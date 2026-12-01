@@ -1,6 +1,6 @@
 # changelog
 
-## Unreleased
+## [0.12.0] - 2026-12-01
 
 - removed from the library: `copyleft_introduced` (use `copyleft_obligations_added`), `compare_versions`, `compare_versions_for_ecosystem` and `is_version_downgrade` (use `Version` or `is_version_downgrade_for_ecosystem`), `Diff::display_name`, `Diff::into_group_by_ecosystem` and the deprecated `Diff::filter_by_ecosystem` (use `DiffOptions::ecosystems`)
 - clap and anyhow are now behind a default `cli` feature, so a library user can drop them with `default-features = false`. the renderers return `renderer::Error` instead of `anyhow::Error`
