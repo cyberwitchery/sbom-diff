@@ -14,8 +14,8 @@ targets = []
 
 [totals]
 workspace_unsafe = 0
-deps_unsafe = 1716
-overall_unsafe = 1716
+deps_unsafe = 1683
+overall_unsafe = 1683
 
 [[units]]
 name = "aho-corasick"
@@ -40,17 +40,12 @@ unsafe_count = 3
 [[units]]
 name = "anyhow"
 kind = "dep"
-unsafe_count = 86
+unsafe_count = 87
 
 [[units]]
 name = "block-buffer"
 kind = "dep"
 unsafe_count = 21
-
-[[units]]
-name = "chrono"
-kind = "dep"
-unsafe_count = 3
 
 [[units]]
 name = "clap_lex"
@@ -100,7 +95,7 @@ unsafe_count = 13
 [[units]]
 name = "jiff"
 kind = "dep"
-unsafe_count = 58
+unsafe_count = 56
 
 [[units]]
 name = "jiff-core"
@@ -111,11 +106,6 @@ unsafe_count = 1
 name = "libc"
 kind = "dep"
 unsafe_count = 15
-
-[[units]]
-name = "log"
-kind = "dep"
-unsafe_count = 5
 
 [[units]]
 name = "memchr"
@@ -230,7 +220,7 @@ unsafe_count = 51
 [[units]]
 name = "syn"
 kind = "dep"
-unsafe_count = 97
+unsafe_count = 73
 
 [[units]]
 name = "time"
