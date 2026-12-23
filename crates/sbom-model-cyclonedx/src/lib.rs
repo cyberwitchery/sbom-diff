@@ -63,6 +63,12 @@ const COMPONENT_MEMBERS: &[&str] = &[
 /// instead of a cryptic parse error.
 const MAX_COMPONENT_DEPTH: usize = 32;
 
+/// how deep the elements of an XML document may nest.
+///
+/// `cyclonedx-bom` recurses once per level, so a deeper document could overflow
+/// the stack. serde_json holds JSON documents to the same depth.
+const MAX_XML_DEPTH: usize = 128;
+
 /// parser for CycloneDX documents.
 ///
 /// converts CycloneDX 1.3-1.6 JSON and XML into the format-agnostic [`Sbom`] type.
@@ -143,6 +149,7 @@ impl CycloneDxReader {
         use std::fmt::Write;
 
         let version = Self::check_cyclonedx_version_xml(data)?;
+        Self::check_xml_depth(data)?;
         let downgraded = version
             .as_deref()
             .is_some_and(|v| DOWNGRADED_SPEC_VERSIONS.contains(&v));
@@ -301,6 +308,26 @@ impl CycloneDxReader {
                 version: version.to_string(),
             })
         }
+    }
+
+    /// refuses a document whose elements nest deeper than [`MAX_XML_DEPTH`].
+    fn check_xml_depth(data: &[u8]) -> Result<(), Error> {
+        let mut depth = 0;
+        for event in xml::EventReader::new(data) {
+            match event {
+                Ok(xml::reader::XmlEvent::StartElement { .. }) => depth += 1,
+                Ok(xml::reader::XmlEvent::EndElement { .. }) => depth -= 1,
+                // not well-formed from here on — let the parser produce the error.
+                Err(_) => break,
+                Ok(_) => {}
+            }
+            if depth > MAX_XML_DEPTH {
+                return Err(Error::XmlParseAllVersions(format!(
+                    "  elements are nested more than {MAX_XML_DEPTH} deep"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// the namespace of the document's root element.
@@ -675,6 +702,24 @@ impl CycloneDxReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_xml_nesting_is_bounded() {
+        for version in ["1.5", "1.6"] {
+            let nested = |depth: usize| {
+                let (open, close) = ("<a>".repeat(depth - 1), "</a>".repeat(depth - 1));
+                format!(r#"<bom xmlns="{XML_NS_PREFIX}{version}">{open}{close}</bom>"#)
+            };
+            for depth in [MAX_XML_DEPTH + 1, 200_000] {
+                let err = CycloneDxReader::read_xml(nested(depth).as_bytes()).unwrap_err();
+                assert!(err.to_string().contains("nested more than"), "got {err}");
+            }
+            // within the bound, the parser decides
+            if let Err(err) = CycloneDxReader::read_xml(nested(MAX_XML_DEPTH).as_bytes()) {
+                assert!(!err.to_string().contains("nested more than"), "got {err}");
+            }
+        }
+    }
 
     #[test]
     fn test_tools_list_parsed() {

@@ -9,6 +9,7 @@ use indexmap::IndexMap;
 use packageurl::PackageUrl;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::str::FromStr;
@@ -178,12 +179,18 @@ pub struct ComponentId(String);
 impl ComponentId {
     /// creates a new identifier from a purl or property hash.
     ///
-    /// if a purl is provided, it will be canonicalized. otherwise, a deterministic
-    /// SHA-256 hash is computed from the provided key-value properties.
+    /// if a purl is provided, it will be canonicalized, and one that does not parse
+    /// is used as it is, unless it starts with `h:`, which only hashed ids do: such a
+    /// purl is hashed. otherwise, a deterministic SHA-256 hash is computed from the
+    /// provided key-value properties. different properties have different hashes,
+    /// whatever text they hold.
     pub fn new(purl: Option<&str>, properties: &[(&str, &str)]) -> Self {
         if let Some(purl) = purl {
             if let Some(parsed) = parse_purl(purl) {
                 return ComponentId(parsed.to_string());
+            }
+            if purl.starts_with("h:") {
+                return Self::new(None, &[("purl", purl)]);
             }
             return ComponentId(purl.to_string());
         }
@@ -191,9 +198,9 @@ impl ComponentId {
         // deterministic hash fallback
         let mut hasher = Sha256::new();
         for (k, v) in properties {
-            hasher.update(k.as_bytes());
+            hasher.update(escape_delimiters(k, &['\\', '|', ':']).as_bytes());
             hasher.update(b":");
-            hasher.update(v.as_bytes());
+            hasher.update(escape_delimiters(v, &['\\', '|']).as_bytes());
             hasher.update(b"|");
         }
         let hash = hex::encode(hasher.finalize());
@@ -222,6 +229,21 @@ impl ComponentId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// puts a backslash before each of `delimiters` in `text`.
+fn escape_delimiters<'a>(text: &'a str, delimiters: &[char]) -> Cow<'a, str> {
+    if !text.contains(delimiters) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len() + 1);
+    for c in text.chars() {
+        if delimiters.contains(&c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    Cow::Owned(escaped)
 }
 
 impl std::fmt::Display for ComponentId {
@@ -696,7 +718,45 @@ impl LicenseRequirement {
             exception: None,
         }
     }
+
+    /// the requirement with a deprecated GNU id respelled as its current one:
+    /// `GPL-3.0` as `GPL-3.0-only`, and `GPL-2.0-with-classpath-exception` as
+    /// `GPL-2.0-only WITH Classpath-exception-2.0`. any other is unchanged.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use sbom_model::LicenseRequirement;
+    ///
+    /// let current = LicenseRequirement::new("GPL-3.0").current_spelling();
+    /// assert_eq!(current.to_string(), "GPL-3.0-only");
+    /// ```
+    pub fn current_spelling(&self) -> Self {
+        let exception = GNU_IDS_WITH_EXCEPTION
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(&self.license))
+            .map(|(_, exception)| exception.to_string());
+        Self {
+            license: current_gnu_id(&self.license),
+            or_later: self.or_later,
+            exception: self.exception.clone().or(exception),
+        }
+    }
 }
+
+/// the deprecated GNU ids that name an exception, with its current id.
+const GNU_IDS_WITH_EXCEPTION: &[(&str, &str)] = &[
+    ("GPL-2.0-with-autoconf-exception", "Autoconf-exception-2.0"),
+    ("GPL-2.0-with-bison-exception", "Bison-exception-2.2"),
+    (
+        "GPL-2.0-with-classpath-exception",
+        "Classpath-exception-2.0",
+    ),
+    ("GPL-2.0-with-font-exception", "Font-exception-2.0"),
+    ("GPL-2.0-with-GCC-exception", "GCC-exception-2.0"),
+    ("GPL-3.0-with-autoconf-exception", "Autoconf-exception-3.0"),
+    ("GPL-3.0-with-GCC-exception", "GCC-exception-3.1"),
+];
 
 impl std::fmt::Display for LicenseRequirement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -723,8 +783,8 @@ fn to_requirement(req: &spdx::LicenseReq) -> LicenseRequirement {
     }
 }
 
-/// the spelling copyleft burdens compare: a deprecated GNU id without `+` reads as its `-only` id.
-fn copyleft_spelling(id: &str) -> String {
+/// a deprecated GNU id without `+` as its `-only` id, without the exception it may name.
+fn current_gnu_id(id: &str) -> String {
     let id = canonical_license_case(id);
     spdx::license_id(&id)
         .filter(|l| l.is_gnu() && l.is_deprecated() && !id.ends_with('+'))
@@ -840,7 +900,7 @@ impl<'a> Licensing<'a> {
             .into_iter()
             .filter(|r| is_copyleft_license(&r.license))
             .filter(|r| !self.satisfiable(|other| other.license != r.license))
-            .map(|r| copyleft_spelling(&r.license))
+            .map(|r| current_gnu_id(&r.license))
             .collect()
     }
 
@@ -854,7 +914,7 @@ impl<'a> Licensing<'a> {
                 choice
                     .into_iter()
                     .filter(|r| is_copyleft_license(&r.license))
-                    .map(|r| copyleft_spelling(&r.license))
+                    .map(|r| current_gnu_id(&r.license))
                     .collect()
             })
             .collect();
@@ -996,14 +1056,14 @@ pub fn copyleft_obligations_added(old: Licensing<'_>, new: Licensing<'_>) -> BTr
         }
         _ => {
             let already = old.mandatory_copyleft();
-            let carried = |r: &LicenseRequirement| already.contains(&copyleft_spelling(&r.license));
+            let carried = |r: &LicenseRequirement| already.contains(&current_gnu_id(&r.license));
             if new.satisfiable(|r| !is_copyleft_license(&r.license) || carried(r)) {
                 return BTreeSet::new();
             }
             new.requirements()
                 .into_iter()
                 .filter(|r| is_copyleft_license(&r.license) && !carried(r))
-                .map(|r| copyleft_spelling(&r.license))
+                .map(|r| current_gnu_id(&r.license))
                 .collect()
         }
     }
@@ -1250,6 +1310,59 @@ mod tests {
             id.as_str(),
             "h:eed73da1effa1cc3ee0960cb8ab57f84e0994c81c8835e9fb5abd82f47f91aa6"
         );
+    }
+
+    #[test]
+    fn test_component_id_hash_separates_fields_from_text_that_looks_like_them() {
+        let id = |name, version, supplier| ComponentId::from_parts(None, name, version, supplier);
+        assert_ne!(id("x|supplier:y", None, None), id("x", None, Some("y")));
+        assert_ne!(id("x|version:1.0", None, None), id("x", Some("1.0"), None));
+        assert_ne!(
+            id("x", Some("1|supplier:y"), None),
+            id("x", Some("1"), Some("y"))
+        );
+        // a name that ends in the escape character, or spells out an escape
+        assert_ne!(id("x\\|supplier:y", None, None), id("x\\", None, Some("y")));
+        assert_ne!(id("x\\|y", None, None), id("x|y", None, None));
+    }
+
+    #[test]
+    fn test_component_id_hash_separates_a_key_from_its_value() {
+        assert_ne!(
+            ComponentId::new(None, &[("a:b", "c")]),
+            ComponentId::new(None, &[("a", "b:c")])
+        );
+    }
+
+    #[test]
+    fn test_component_id_purl_cannot_name_a_hash_id() {
+        let victim = ComponentId::from_parts(None, "victim", Some("1.0"), None);
+        let forged = ComponentId::from_parts(Some(victim.as_str()), "other", None, None);
+        assert_ne!(forged, victim);
+        assert!(forged.as_str().starts_with("h:"));
+    }
+
+    #[test]
+    fn test_every_deprecated_gnu_id_has_a_current_spelling() {
+        let deprecated = spdx::identifiers::LICENSES
+            .iter()
+            .filter_map(|l| spdx::license_id(l.name))
+            .filter(|l| l.is_gnu() && l.is_deprecated() && !l.name.ends_with('+'));
+        for id in deprecated {
+            let current = LicenseRequirement::new(id.name).current_spelling();
+            let license = spdx::license_id(&current.license).unwrap();
+            assert!(!license.is_deprecated(), "{} -> {current}", id.name);
+            assert_eq!(id.name.contains("-with-"), current.exception.is_some());
+            if let Some(exception) = &current.exception {
+                assert!(spdx::exception_id(exception).is_some(), "{exception}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_component_id_keeps_other_unparseable_purls() {
+        let id = ComponentId::new(Some("not a purl"), &[]);
+        assert_eq!(id.as_str(), "not a purl");
     }
 
     #[test]
