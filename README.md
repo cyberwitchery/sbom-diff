@@ -130,6 +130,9 @@ expression the sbom declared, so the operators decide the verdict:
   license change even though the identifiers are unchanged, and it is nameable
   in a policy list by its full spelling,
   `--deny-license "GPL-2.0-only WITH Classpath-exception-2.0"`.
+- a deprecated GNU id and its current spelling name the same license, in a
+  policy list and in the sbom: `--deny-license GPL-3.0` also denies
+  `GPL-3.0-only`. it does not deny `GPL-3.0-or-later`, which is another license.
 
 components whose sbom declares no expression — free-text names, `LicenseRef-`
 identifiers, or per-license `id`/`name` entries — are gated on their identifier

@@ -11,7 +11,7 @@ sbom-diff [flags] <old-file> <new-file>
 - `--only <fields>`: comma-separated list of fields to report (version, license, supplier, purl, description, hashes, ecosystem, deps).
 - `--deny-license <license>`: fail (exit 2) if a component in the new sbom can only be taken under this license.
 - `--allow-license <license>`: fail (exit 2) if a component in the new sbom cannot be taken under the allowed licenses alone. a component with no license information fails it.
-- each `--deny-license` or `--allow-license` names one license: an SPDX id, its `+` form, or `<id> WITH <exception>`. repeat the flag once per license; an expression such as `MIT OR Apache-2.0` is an error (exit 1). an entry that is not an SPDX id or a `LicenseRef-` prints a warning, since it can only match a free-text license name.
+- each `--deny-license` or `--allow-license` names one license: an SPDX id, its `+` form, or `<id> WITH <exception>`. a deprecated GNU id is read as its current spelling, so `GPL-3.0` also names `GPL-3.0-only`. repeat the flag once per license; an expression such as `MIT OR Apache-2.0` is an error (exit 1). an entry that is not an SPDX id or a `LicenseRef-` prints a warning, since it can only match a free-text license name.
 - `--fail-on <condition>`: fail (exit 3) on a condition from the table below; repeatable. a license violation in the same run exits 2 instead.
 - `--include-ecosystem <name>`, `--exclude-ecosystem <name>`: diff and gate only the components in these ecosystems, or leave them out; repeatable, case-insensitive. a component with no ecosystem is `unknown`. both scope every gate, the license gates included.
 - `--group-by-ecosystem`: break down counts by package ecosystem, and group the report's components by it.

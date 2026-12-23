@@ -47,6 +47,11 @@ const INTEGER_VALUED: &[&str] = &["lineNumber", "offset", "order"];
 /// root element names emitted by SPDX 2.x XML producers.
 const ROOT_NAMES: &[&str] = &["Document", "SpdxDocument"];
 
+/// how deep elements may nest. dropping the converted value recurses once per
+/// level, so a deeper document could overflow the stack. serde_json holds JSON
+/// documents to the same depth.
+const MAX_DEPTH: usize = 128;
+
 struct Frame {
     name: String,
     children: Map<String, Value>,
@@ -96,6 +101,11 @@ pub(crate) fn xml_to_json(input: &[u8]) -> Result<Value, Error> {
                     return Err(Error::Xml(format!(
                         "unexpected second root element '{}'",
                         name.local_name
+                    )));
+                }
+                if stack.len() == MAX_DEPTH {
+                    return Err(Error::Xml(format!(
+                        "elements are nested more than {MAX_DEPTH} deep"
                     )));
                 }
                 stack.push(Frame {
@@ -252,6 +262,23 @@ mod tests {
             r#"<spdx:Document xmlns:spdx="http://spdx.org/rdf/terms"><spdx:name>doc</spdx:name></spdx:Document>"#,
         );
         assert_eq!(value["name"], serde_json::json!("doc"));
+    }
+
+    #[test]
+    fn test_nesting_is_bounded() {
+        let nested = |depth: usize| {
+            let inner = depth - 1;
+            format!(
+                "<Document>{}{}</Document>",
+                "<a>".repeat(inner),
+                "</a>".repeat(inner)
+            )
+        };
+        assert!(xml_to_json(nested(MAX_DEPTH).as_bytes()).is_ok());
+        for depth in [MAX_DEPTH + 1, 200_000] {
+            let err = xml_to_json(nested(depth).as_bytes()).unwrap_err();
+            assert!(err.to_string().contains("nested"), "got {err}");
+        }
     }
 
     #[test]

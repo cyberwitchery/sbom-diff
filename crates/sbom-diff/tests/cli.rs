@@ -2603,6 +2603,57 @@ fn fail_on_copyleft_added_ignores_a_license_name_case_change() {
 }
 
 #[test]
+fn a_component_named_like_another_ones_fields_does_not_hide_it_from_the_gates() {
+    let dir = std::env::temp_dir().join("sbom-diff-cli-test-forged-identity");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("old.json");
+    let new = dir.join("new.json");
+    std::fs::write(
+        &old,
+        r#"{"bomFormat":"CycloneDX","specVersion":"1.6","version":1,"components":[]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &new,
+        r#"{"bomFormat":"CycloneDX","specVersion":"1.6","version":1,"components":[
+            {"type":"library","name":"pkg","supplier":{"name":"acme"},"licenses":[{"license":{"id":"GPL-3.0-only"}}]},
+            {"type":"library","name":"pkg|supplier:acme","licenses":[{"license":{"id":"MIT"}}]}]}"#,
+    )
+    .unwrap();
+
+    let out = sbom_diff()
+        .args([&old, &new])
+        .args(["--deny-license", "GPL-3.0-only"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn deeply_nested_xml_is_an_error_and_not_a_crash() {
+    let dir = std::env::temp_dir().join("sbom-diff-cli-test-nested-xml");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (open, close) = ("<a>".repeat(30_000), "</a>".repeat(30_000));
+    for (name, root, namespace) in [
+        ("spdx.xml", "Document", ""),
+        (
+            "cdx.xml",
+            "bom",
+            r#" xmlns="http://cyclonedx.org/schema/bom/1.5""#,
+        ),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("<{root}{namespace}>{open}{close}</{root}>")).unwrap();
+        let out = sbom_diff().args([&path, &path]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{name}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("nested more than 128 deep"), "{stderr}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn license_gates_read_deprecated_ids_and_a_gnu_plus_inside_an_expression() {
     let dir = std::env::temp_dir().join("sbom-diff-cli-test-deprecated-license-ids");
     std::fs::create_dir_all(&dir).unwrap();

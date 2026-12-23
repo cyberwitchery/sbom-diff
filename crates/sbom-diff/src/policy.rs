@@ -498,7 +498,9 @@ impl Policy {
 /// an entry can be the bare identifier, its `+` form, or the full
 /// `<id> WITH <exception>` spelling; an exception is only nameable through the
 /// latter, so allowing a license never implies allowing the exception alone.
+/// the list holds entries as [`policy_spelling`] spells them.
 fn requirement_listed(req: &LicenseRequirement, list: &HashSet<String>) -> bool {
+    let req = req.current_spelling();
     if list.contains(&req.license.to_ascii_lowercase()) {
         return true;
     }
@@ -508,7 +510,8 @@ fn requirement_listed(req: &LicenseRequirement, list: &HashSet<String>) -> bool 
     req.exception.is_some() && list.contains(&req.to_string().to_ascii_lowercase())
 }
 
-/// lowercases a policy entry as the license gates read it: `GPL-3.0+` lists `gpl-3.0-or-later`.
+/// lowercases a policy entry as the license gates read it: `GPL-3.0+` lists
+/// `gpl-3.0-or-later`, and `GPL-3.0` lists `gpl-3.0-only`.
 fn policy_spelling(entry: &str) -> String {
     let ids = BTreeSet::from([entry.to_string()]);
     let reqs = Licensing {
@@ -517,7 +520,7 @@ fn policy_spelling(entry: &str) -> String {
     }
     .requirements();
     match reqs.first() {
-        Some(req) if reqs.len() == 1 => req.to_string().to_ascii_lowercase(),
+        Some(req) if reqs.len() == 1 => req.current_spelling().to_string().to_ascii_lowercase(),
         _ => entry.to_ascii_lowercase(),
     }
 }
@@ -901,6 +904,49 @@ mod tests {
             ["license GPL-3.0-only is not allowed (component a@1)"]
         );
         assert!(check_licenses(&sbom, &[], &["GPL-3.0-only".into()]).is_empty());
+    }
+
+    #[test]
+    fn test_check_licenses_equates_deprecated_and_current_ids() {
+        for (a, b) in [
+            ("GPL-2.0", "GPL-2.0-only"),
+            ("GPL-3.0", "GPL-3.0-only"),
+            ("LGPL-2.1", "LGPL-2.1-only"),
+            ("AGPL-3.0", "AGPL-3.0-only"),
+            ("GFDL-1.1", "GFDL-1.1-only"),
+            (
+                "GPL-2.0-with-classpath-exception",
+                "GPL-2.0-only WITH Classpath-exception-2.0",
+            ),
+        ] {
+            for (entry, declared) in [(a, b), (b, a)] {
+                let mut sbom = Sbom::default();
+                let mut c = Component::new("a".into(), Some("1".into()));
+                c.licenses.insert(declared.into());
+                c.license_expression = Some(declared.into());
+                sbom.components.insert(c.id.clone(), c);
+
+                assert_eq!(
+                    messages(&check_licenses(&sbom, &[entry.into()], &[])),
+                    [format!("license {declared} is denied (component a@1)")],
+                    "deny {entry}"
+                );
+                assert!(
+                    check_licenses(&sbom, &[], &[entry.into()]).is_empty(),
+                    "allow {entry}, declared {declared}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_check_licenses_keeps_only_and_or_later_apart() {
+        let mut sbom = Sbom::default();
+        let mut c = Component::new("a".into(), Some("1".into()));
+        c.licenses.insert("GPL-3.0-or-later".into());
+        sbom.components.insert(c.id.clone(), c);
+        assert!(check_licenses(&sbom, &["GPL-3.0".into()], &[]).is_empty());
+        assert_eq!(check_licenses(&sbom, &[], &["GPL-3.0".into()]).len(), 1);
     }
 
     #[test]
