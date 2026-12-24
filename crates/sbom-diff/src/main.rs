@@ -80,7 +80,18 @@ enum Output {
     Csv,
 }
 
+/// enough for the deepest document the readers accept; windows gives the main thread 1 MB.
+const STACK_SIZE: usize = 8 << 20;
+
 fn main() -> anyhow::Result<()> {
+    std::thread::Builder::new()
+        .stack_size(STACK_SIZE)
+        .spawn(run)?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn run() -> anyhow::Result<()> {
     let args = Args::try_parse().unwrap_or_else(|err| {
         if err.use_stderr() {
             let _ = err.print();

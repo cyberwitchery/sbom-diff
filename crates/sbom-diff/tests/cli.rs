@@ -2654,6 +2654,29 @@ fn deeply_nested_xml_is_an_error_and_not_a_crash() {
 }
 
 #[test]
+#[cfg(unix)]
+fn the_deepest_accepted_document_reads_with_a_small_main_stack() {
+    let path = std::env::temp_dir().join("sbom-diff-cli-test-nested-components.json");
+    let mut component = r#"{"type":"library","name":"a"}"#.to_string();
+    for _ in 1..63 {
+        component = format!(r#"{{"type":"library","name":"a","components":[{component}]}}"#);
+    }
+    let sbom =
+        format!(r#"{{"bomFormat":"CycloneDX","specVersion":"1.7","components":[{component}]}}"#);
+    std::fs::write(&path, sbom).unwrap();
+    // windows gives the main thread 1 MB
+    let out = Command::new("sh")
+        .args(["-c", r#"ulimit -s 1024 && exec "$0" "$@""#])
+        .arg(env!("CARGO_BIN_EXE_sbom-diff"))
+        .args([&path, &path])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
 fn license_gates_read_deprecated_ids_and_a_gnu_plus_inside_an_expression() {
     let dir = std::env::temp_dir().join("sbom-diff-cli-test-deprecated-license-ids");
     std::fs::create_dir_all(&dir).unwrap();
