@@ -15,12 +15,11 @@ both adapters produce:
 ## cyclonedx -> model
 
 - parser: `sbom-model-cyclonedx` using `cyclonedx-bom`
-- input formats: json and xml (1.3, 1.4, 1.5, 1.6)
-- xml version detection: tries 1.5, 1.4, 1.3 in order; first successful parse wins
-- 1.6 documents are read under 1.5 rules: `cyclonedx-bom` tops out at 1.5, and 1.6 is a superset of it for every field this model reads. json swaps `specVersion` in the parsed value and drops every `evidence` member from it, the one field whose type 1.6 widened (`evidence.identity` became an array of identities, which the 1.5 model refuses rather than ignores); xml re-encodes the document with the namespace pinned to 1.5, rewriting namespace declarations only, so element text and attribute values are left as the parser read them
-- a 1.6 document pushes a warning onto `Sbom.warnings` naming the version and the 1.6-only fields the read drops (component `authors`/`manufacturer`/`omniborId`/`swhid`/`tags`, license `acknowledgement`, `cryptoProperties`, `declarations`, `definitions`) plus component `evidence`, which no format this model reads surfaces
+- input formats: json and xml (1.3, 1.4, 1.5, 1.6, 1.7), each read under its own version's rules
 - the xml version is read from the root element's namespace — its default declaration, or the prefix it is bound through when that declaration names no cyclonedx namespace — so the same url in a comment, in element text or in an unrelated attribute is not mistaken for it
-- 1.7 and later are refused with an unsupported-version error
+- any other version is refused with an unsupported-version error
+- component `data`, `evidence` and `modelCard` are dropped from json before parsing: this model has no field for them, and `cyclonedx-bom` refuses some documents over them that the schema allows
+- a component with a `versionRange` (1.7) has no `version`, so a changed range is not a change; one warning per document names the first such component
 - purl extraction:
   - source: `component.purl`
   - target: `Component.purl`
@@ -28,8 +27,10 @@ both adapters produce:
 - licences:
   - source: `component.licenses`
   - target: `Component.licenses`
+  - when some entries are marked `"acknowledgement": "concluded"` (1.6 and later), only those are read, as spdx's concluded license is
   - `license.id` / `license.name` entries are copied
   - an expression entry is kept whole as `Component.license_expression`, which the license gates evaluate, and expanded into its individual license ids in `Component.licenses`
+  - an expression beside other entries (1.7) is joined with them, `(MIT OR ISC) AND (Zlib)`, as every entry applies; if an entry is not valid spdx, such as a free-text `license.name`, there is no expression and every id applies
 - hashes:
   - source: `component.hashes`
   - target: `Component.hashes`

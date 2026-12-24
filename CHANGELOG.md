@@ -1,5 +1,16 @@
 # changelog
 
+## Unreleased
+
+- CycloneDX 1.7 documents are now read, JSON and XML; every one was refused, and 1.7 is what syft and cdxgen write by default
+- CycloneDX 1.6 documents are now read as 1.6 instead of under 1.5 rules, without the warning that said so
+- when a CycloneDX component's `licenses` mark some entries `"acknowledgement": "concluded"`, only those are read, as the SPDX reader prefers the concluded license. in a 1.6 document every entry applied, so `--deny-license` could fire on a license that was only declared
+- a CycloneDX `licenses` list that holds an expression beside other entries, as 1.7 allows, keeps the choice the expression offers: `MIT OR GPL-3.0-only` beside `Apache-2.0` passes `--deny-license GPL-3.0-only`. a list that also holds a free-text `license.name` still reads as if every id applied
+- a CycloneDX 1.7 `versionRange` is not compared, and a warning says so
+- fix a valid CycloneDX 1.3 or 1.4 XML document printing a warning that it failed to parse as a later version
+- fix a CycloneDX 1.5 JSON document with an `evidence.callstack` that has no `frames` failing to load
+- removed from `sbom-model-cyclonedx`: `Error::XmlRewrite`
+
 ## [0.13.0] - 2026-12-24
 
 - releases now carry prebuilt binaries for linux, macos and windows, with build provenance attestations, so `cargo binstall sbom-diff` no longer compiles from source
