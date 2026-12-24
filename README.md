@@ -86,6 +86,8 @@ pkg:npm/pkg-a@1.1.0
 cargo install sbom-diff
 ```
 
+or, without compiling, `cargo binstall sbom-diff`.
+
 ## use cases
 
 - **pr review**: generate markdown diffs to comment on pull requests

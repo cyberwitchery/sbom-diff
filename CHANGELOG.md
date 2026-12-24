@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- releases now carry prebuilt binaries for linux, macos and windows, with build provenance attestations, so `cargo binstall sbom-diff` no longer compiles from source
 - fix two components without a purl sharing one id when the name of one spells out the fields of the other, such as `x|supplier:y` and `x` from supplier `y`, or when a purl that does not parse spells the other's `h:` id: the later one replaced the earlier, so `--deny-license` passed on a component it should deny. the `h:` id of a component with `|` or `\` in its name, version or supplier changes; every other id is as before
 - fix `--deny-license` and `--allow-license` taking a deprecated GNU id and its current spelling for two licenses: `--deny-license GPL-3.0` let `GPL-3.0-only` through, and the other way round. `sbom-model` adds `LicenseRequirement::current_spelling`
 - fix a crash (exit 134) on an XML sbom, SPDX or CycloneDX, with elements nested a few thousand deep. one nested more than 128 deep is now an error (exit 1), as in JSON
