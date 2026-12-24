@@ -1,6 +1,6 @@
 # changelog
 
-## Unreleased
+## [0.13.0] - 2026-12-24
 
 - releases now carry prebuilt binaries for linux, macos and windows, with build provenance attestations, so `cargo binstall sbom-diff` no longer compiles from source
 - fix two components without a purl sharing one id when the name of one spells out the fields of the other, such as `x|supplier:y` and `x` from supplier `y`, or when a purl that does not parse spells the other's `h:` id: the later one replaced the earlier, so `--deny-license` passed on a component it should deny. the `h:` id of a component with `|` or `\` in its name, version or supplier changes; every other id is as before
