@@ -394,7 +394,7 @@ impl CycloneDxReader {
 
     /// reads the `concluded` entries, or all if none is or they conclude nothing
     /// (`NOASSERTION`, `NONE`). an expression beside other entries is joined to
-    /// them with `AND`, if all of them are SPDX.
+    /// those that are SPDX with `AND`; free text stays beside it, in `licenses`.
     fn read_licenses(entries: &[LicenseChoice], comp: &mut Component) {
         let entries: Vec<_> = entries.iter().map(Self::lift_expression).collect();
         let is_concluded = |entry: &&LicenseChoice| {
@@ -438,11 +438,17 @@ impl CycloneDxReader {
 
         comp.license_expression = match read.as_slice() {
             [LicenseChoice::Expression(e)] => Some(e.to_string()),
-            read if read
-                .iter()
-                .any(|entry| matches!(entry, LicenseChoice::Expression(_))) =>
+            read if read.iter().any(|entry| {
+                matches!(entry, LicenseChoice::Expression(e) if is_spdx_expression(&e.to_string()))
+            }) =>
             {
-                Some(format!("({})", terms.join(") AND ("))).filter(|e| is_spdx_expression(e))
+                terms.retain(|term| is_spdx_expression(term));
+                terms.sort_by_cached_key(|term| canonical_license_case(term));
+                terms.dedup_by_key(|term| canonical_license_case(term));
+                match terms.as_slice() {
+                    [term] => Some(term.clone()),
+                    terms => Some(format!("({})", terms.join(") AND ("))),
+                }
             }
             _ => None,
         };
@@ -1842,11 +1848,16 @@ mod tests {
             &'static [&'static str],
         );
         const DUAL: Entry = ("expression", "MIT OR GPL-3.0-only", "");
-        let rows: [Row; 15] = [
+        let rows: [Row; 16] = [
             (
                 &[DUAL, ("id", "Apache-2.0", "")],
-                Some("(MIT OR GPL-3.0-only) AND (Apache-2.0)"),
+                Some("(Apache-2.0) AND (MIT OR GPL-3.0-only)"),
                 &["Apache-2.0", "GPL-3.0-only", "MIT"],
+            ),
+            (
+                &[("id", "Apache-2.0", ""), DUAL, ("name", "apache-2.0", "")],
+                Some("(Apache-2.0) AND (MIT OR GPL-3.0-only)"),
+                &["Apache-2.0", "GPL-3.0-only", "MIT", "apache-2.0"],
             ),
             (
                 &[("name", "ISC", ""), DUAL],
@@ -1855,7 +1866,7 @@ mod tests {
             ),
             (
                 &[DUAL, ("name", "Acme License", "")],
-                None,
+                Some("MIT OR GPL-3.0-only"),
                 &["Acme License", "GPL-3.0-only", "MIT"],
             ),
             (
@@ -1909,7 +1920,7 @@ mod tests {
                     ("id", "MIT", ""),
                     ("name", "GPL-2.0-only AND BSD-3-Clause", ""),
                 ],
-                Some("(MIT) AND (GPL-2.0-only AND BSD-3-Clause)"),
+                Some("(GPL-2.0-only AND BSD-3-Clause) AND (MIT)"),
                 &["BSD-3-Clause", "GPL-2.0-only", "MIT"],
             ),
             (
@@ -1932,7 +1943,7 @@ mod tests {
                     ("name", "MIT OR GPL-3.0-only", ""),
                     ("name", "Acme License", ""),
                 ],
-                None,
+                Some("MIT OR GPL-3.0-only"),
                 &["Acme License", "GPL-3.0-only", "MIT"],
             ),
             (

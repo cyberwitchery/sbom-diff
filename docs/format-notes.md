@@ -30,7 +30,7 @@ both adapters produce:
   - when some entries are marked `"acknowledgement": "concluded"` (1.6 and later), only those are read, as spdx's concluded license is, unless they say `NOASSERTION` or `NONE`
   - `license.id` / `license.name` entries are copied, unless one holds an spdx expression of several terms, such as `MIT OR ISC`; it is read as an expression entry
   - an expression entry is kept whole as `Component.license_expression`, which the license gates evaluate, and expanded into its individual license ids in `Component.licenses`
-  - an expression beside other entries (1.7, or one in a `license.name`) is joined with them, `(MIT OR ISC) AND (Zlib)`, as every entry applies; if an entry is not valid spdx, such as a free-text `license.name`, there is no expression and every id applies
+  - an expression beside other entries (1.7, or one in a `license.name`) is joined with them, `(MIT OR ISC) AND (Zlib)`, as every entry applies; an entry that is not valid spdx, such as a free-text `license.name`, stays out of the expression and applies beside it
 - hashes:
   - source: `component.hashes`
   - target: `Component.hashes`

@@ -139,7 +139,8 @@ expression the sbom declared, so the operators decide the verdict:
 components whose sbom declares no expression — free-text names, `LicenseRef-`
 identifiers, or per-license `id`/`name` entries — are gated on their identifier
 set, where every identifier applies. a cyclonedx `name` or `id` that holds an
-expression itself, such as `GPL-2.0-only AND BSD-3-Clause`, is read as one.
+expression itself, such as `GPL-2.0-only AND BSD-3-Clause`, is read as one, and
+every other entry of its list applies as well.
 
 a license change is reported when the two sides are satisfied by different sets
 of licenses, and only then. reordering operands, adding parentheses and

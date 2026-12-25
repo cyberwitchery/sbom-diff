@@ -2747,6 +2747,7 @@ fn license_gates_read_deprecated_ids_and_a_gnu_plus_inside_an_expression() {
             &["--allow-license", "GPL-3.0+"],
             0,
         ),
+        ("MIT", "MIT", &["--allow-license", "MIT OR mit"], 0),
         (
             "GPL-2.0-only",
             "GPL-2.0-only",
@@ -2779,12 +2780,13 @@ fn license_gates_read_deprecated_ids_and_a_gnu_plus_inside_an_expression() {
 fn license_gates_read_an_expression_in_a_license_name() {
     let dir = std::env::temp_dir().join("sbom-diff-cli-test-license-name");
     std::fs::create_dir_all(&dir).unwrap();
-    let sbom = |file: &str, name: &str| {
+    let sbom = |file: &str, names: &str| {
         let path = dir.join(file);
+        let names = names.replace(" | ", r#""}},{"license":{"name":""#);
         std::fs::write(
             &path,
             format!(
-                r#"{{"bomFormat":"CycloneDX","specVersion":"1.6","version":1,"components":[{{"type":"library","name":"x","version":"1.0","purl":"pkg:npm/x@1.0","licenses":[{{"license":{{"id":"MIT"}}}},{{"license":{{"name":"{name}"}}}}]}}]}}"#
+                r#"{{"bomFormat":"CycloneDX","specVersion":"1.6","version":1,"components":[{{"type":"library","name":"x","version":"1.0","purl":"pkg:npm/x@1.0","licenses":[{{"license":{{"id":"MIT"}}}},{{"license":{{"name":"{names}"}}}}]}}]}}"#
             ),
         )
         .unwrap();
@@ -2806,6 +2808,18 @@ fn license_gates_read_an_expression_in_a_license_name() {
         ),
         ("ISC", "MIT OR GPL-3.0-only", ["--allow-license", "MIT"], 0),
         ("isc", "ISC", ["--fail-on", "license-changed"], 0),
+        (
+            "ISC OR GPL-3.0-only | Acme License",
+            "ISC AND GPL-3.0-only | Acme License",
+            ["--fail-on", "license-changed"],
+            3,
+        ),
+        (
+            "ISC",
+            "ISC OR GPL-3.0-only | Acme License",
+            ["--deny-license", "GPL-3.0-only"],
+            0,
+        ),
     ] {
         let out = sbom_diff()
             .arg(sbom("old.json", old))
