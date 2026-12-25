@@ -1,11 +1,13 @@
 #![doc = include_str!("../readme.md")]
 
+use cyclonedx_bom::external_models::spdx::SpdxExpression;
 use cyclonedx_bom::models::bom::SpecVersion;
 use cyclonedx_bom::models::license::{LicenseAcknowledgement, LicenseChoice, LicenseIdentifier};
 use sbom_model::{
     canonical_algorithm_name, canonical_license_case, is_spdx_expression, parse_license_expression,
-    Component, ComponentId, DependencyKind, Sbom,
+    Component, ComponentId, DependencyKind, Licensing, Sbom,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use thiserror::Error;
@@ -363,10 +365,38 @@ impl CycloneDxReader {
         Ok(sbom)
     }
 
+    /// the entry, as an expression if its `name` or `id` holds one of several terms.
+    fn lift_expression(entry: &LicenseChoice) -> Cow<'_, LicenseChoice> {
+        let LicenseChoice::License(l) = entry else {
+            return Cow::Borrowed(entry);
+        };
+        let license = match &l.license_identifier {
+            LicenseIdentifier::Name(n) => n.to_string(),
+            LicenseIdentifier::SpdxId(id) => id.to_string(),
+        };
+        let licensing = Licensing {
+            expression: Some(&license),
+            ids: &BTreeSet::new(),
+        };
+        // `satisfiable` visits every term, a repeated one included
+        let mut terms = 0;
+        licensing.satisfiable(|_| {
+            terms += 1;
+            true
+        });
+        if terms < 2 {
+            return Cow::Borrowed(entry);
+        }
+        let mut expression = SpdxExpression::new(&license);
+        expression.acknowledgement = l.acknowledgement.clone();
+        Cow::Owned(LicenseChoice::Expression(expression))
+    }
+
     /// reads the `concluded` entries, or all if none is or they conclude nothing
     /// (`NOASSERTION`, `NONE`). an expression beside other entries is joined to
-    /// them with `AND`, if all of them are SPDX.
+    /// those that are SPDX with `AND`; free text stays beside it, in `licenses`.
     fn read_licenses(entries: &[LicenseChoice], comp: &mut Component) {
+        let entries: Vec<_> = entries.iter().map(Self::lift_expression).collect();
         let is_concluded = |entry: &&LicenseChoice| {
             let (acknowledgement, license) = match entry {
                 LicenseChoice::License(l) => match &l.license_identifier {
@@ -378,9 +408,13 @@ impl CycloneDxReader {
             *acknowledgement == Some(LicenseAcknowledgement::Concluded)
                 && !matches!(license.as_str(), "NOASSERTION" | "NONE")
         };
-        let mut read: Vec<_> = entries.iter().filter(is_concluded).collect();
+        let mut read: Vec<&LicenseChoice> = entries
+            .iter()
+            .map(Cow::as_ref)
+            .filter(is_concluded)
+            .collect();
         if read.is_empty() {
-            read = entries.iter().collect();
+            read = entries.iter().map(Cow::as_ref).collect();
         }
 
         let mut terms = Vec::new();
@@ -404,11 +438,17 @@ impl CycloneDxReader {
 
         comp.license_expression = match read.as_slice() {
             [LicenseChoice::Expression(e)] => Some(e.to_string()),
-            read if read
-                .iter()
-                .any(|entry| matches!(entry, LicenseChoice::Expression(_))) =>
+            read if read.iter().any(|entry| {
+                matches!(entry, LicenseChoice::Expression(e) if is_spdx_expression(&e.to_string()))
+            }) =>
             {
-                Some(format!("({})", terms.join(") AND ("))).filter(|e| is_spdx_expression(e))
+                terms.retain(|term| is_spdx_expression(term));
+                terms.sort_by_cached_key(|term| canonical_license_case(term));
+                terms.dedup_by_key(|term| canonical_license_case(term));
+                match terms.as_slice() {
+                    [term] => Some(term.clone()),
+                    terms => Some(format!("({})", terms.join(") AND ("))),
+                }
             }
             _ => None,
         };
@@ -1808,11 +1848,16 @@ mod tests {
             &'static [&'static str],
         );
         const DUAL: Entry = ("expression", "MIT OR GPL-3.0-only", "");
-        let rows: [Row; 9] = [
+        let rows: [Row; 16] = [
             (
                 &[DUAL, ("id", "Apache-2.0", "")],
-                Some("(MIT OR GPL-3.0-only) AND (Apache-2.0)"),
+                Some("(Apache-2.0) AND (MIT OR GPL-3.0-only)"),
                 &["Apache-2.0", "GPL-3.0-only", "MIT"],
+            ),
+            (
+                &[("id", "Apache-2.0", ""), DUAL, ("name", "apache-2.0", "")],
+                Some("(Apache-2.0) AND (MIT OR GPL-3.0-only)"),
+                &["Apache-2.0", "GPL-3.0-only", "MIT", "apache-2.0"],
             ),
             (
                 &[("name", "ISC", ""), DUAL],
@@ -1821,7 +1866,7 @@ mod tests {
             ),
             (
                 &[DUAL, ("name", "Acme License", "")],
-                None,
+                Some("MIT OR GPL-3.0-only"),
                 &["Acme License", "GPL-3.0-only", "MIT"],
             ),
             (
@@ -1869,6 +1914,45 @@ mod tests {
                 ],
                 Some("(MIT OR ISC) AND (Zlib)"),
                 &["ISC", "MIT", "Zlib"],
+            ),
+            (
+                &[
+                    ("id", "MIT", ""),
+                    ("name", "GPL-2.0-only AND BSD-3-Clause", ""),
+                ],
+                Some("(GPL-2.0-only AND BSD-3-Clause) AND (MIT)"),
+                &["BSD-3-Clause", "GPL-2.0-only", "MIT"],
+            ),
+            (
+                &[("id", "mit or isc", "")],
+                Some("mit or isc"),
+                &["ISC", "MIT"],
+            ),
+            (
+                &[(
+                    "name",
+                    "GPL-2.0-only OR GPL-2.0-only WITH Classpath-exception-2.0",
+                    "",
+                )],
+                Some("GPL-2.0-only OR GPL-2.0-only WITH Classpath-exception-2.0"),
+                &["GPL-2.0-only"],
+            ),
+            (&[("name", "MIT OR mit", "")], Some("MIT OR mit"), &["MIT"]),
+            (
+                &[
+                    ("name", "MIT OR GPL-3.0-only", ""),
+                    ("name", "Acme License", ""),
+                ],
+                Some("MIT OR GPL-3.0-only"),
+                &["Acme License", "GPL-3.0-only", "MIT"],
+            ),
+            (
+                &[
+                    ("id", "GPL-3.0-only", "declared"),
+                    ("name", "MIT OR ISC", "concluded"),
+                ],
+                Some("MIT OR ISC"),
+                &["ISC", "MIT"],
             ),
         ];
         for (entries, expression, ids) in rows {

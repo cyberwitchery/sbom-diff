@@ -278,9 +278,9 @@ pub struct Component {
     /// the SPDX license expression the source document declared, when it
     /// declared one (e.g., "MIT OR Apache-2.0").
     ///
-    /// [`licenses`](Self::licenses) is the flattened identifier set of this
-    /// expression and stays populated either way; policy decisions should go
-    /// through [`licensing`](Self::licensing), which keeps the operators.
+    /// [`licenses`](Self::licenses) holds every identifier of this expression, and
+    /// any that applies beside it; policy decisions should go through
+    /// [`licensing`](Self::licensing), which keeps the operators.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license_expression: Option<String>,
     /// checksums keyed by algorithm (e.g., "sha256" -> "abc123...").
@@ -785,8 +785,8 @@ fn to_requirement(req: &spdx::LicenseReq) -> LicenseRequirement {
 
 /// a deprecated GNU id without `+` as its `-only` id, without the exception it may name.
 fn current_gnu_id(id: &str) -> String {
-    let id = canonical_license_case(id);
-    spdx::license_id(&id)
+    spdx_spelling(id)
+        .and_then(spdx::license_id)
         .filter(|l| l.is_gnu() && l.is_deprecated() && !id.ends_with('+'))
         .and_then(|l| {
             spdx::gnu_license_id(
@@ -794,7 +794,8 @@ fn current_gnu_id(id: &str) -> String {
                 false,
             )
         })
-        .map_or(id, |l| l.name.to_string())
+        .map_or(id, |l| l.name)
+        .to_string()
 }
 
 /// reads a flat identifier as the requirement it is inside an expression.
@@ -811,8 +812,8 @@ fn flat_requirement(id: &str) -> LicenseRequirement {
 /// the licensing a component declares.
 ///
 /// carries the SPDX expression when the source document had one, so `AND`/`OR`
-/// and `WITH` survive; otherwise it falls back to the flattened identifier set,
-/// which is read as a conjunction (every identifier applies).
+/// and `WITH` survive. an identifier the expression does not name, such as free
+/// text listed beside it, applies as well; without an expression all of them do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Licensing<'a> {
     /// the declared SPDX expression, if any.
@@ -833,9 +834,9 @@ impl<'a> Licensing<'a> {
     /// reports whether the licensing can be satisfied by taking on only
     /// requirements `acceptable` approves of.
     ///
-    /// `OR` lets the consumer pick one side, `AND` demands both. an expression
-    /// that fails to parse, or an absent expression, falls back to requiring
-    /// every identifier in the flat set.
+    /// `OR` lets the consumer pick one side, `AND` demands both. an identifier
+    /// the expression does not name is demanded too: every one in the flat set
+    /// if the expression is absent or fails to parse.
     ///
     /// # Example
     ///
@@ -854,44 +855,58 @@ impl<'a> Licensing<'a> {
     where
         F: FnMut(&LicenseRequirement) -> bool,
     {
-        if let Some(expression) = self.expression {
-            if let Ok(expr) = parse_expression(expression) {
-                return expr.evaluate(|req| acceptable(&to_requirement(req)));
-            }
-        }
-        self.ids.iter().all(|id| acceptable(&flat_requirement(id)))
+        let (expression, beside) = self.parts();
+        expression.is_none_or(|e| e.evaluate(|req| acceptable(&to_requirement(req))))
+            && beside.iter().all(acceptable)
+    }
+
+    /// the expression, if it parses, and what the identifiers it does not name require.
+    fn parts(&self) -> (Option<spdx::Expression>, BTreeSet<LicenseRequirement>) {
+        let expression = self.expression.and_then(|e| parse_expression(e).ok());
+        let named: BTreeSet<String> = expression
+            .iter()
+            .flat_map(|e| e.requirements())
+            .map(|r| current_gnu_id(&to_requirement(&r.req).license))
+            .collect();
+        let is_named = |id: &str| {
+            let ids = parse_license_expression(id);
+            ids.iter().all(|id| named.contains(&current_gnu_id(id)))
+        };
+        let beside = self
+            .ids
+            .iter()
+            .filter(|id| named.is_empty() || !is_named(id))
+            .map(|id| flat_requirement(id))
+            .collect();
+        (expression, beside)
     }
 
     /// returns every requirement the licensing mentions, whether or not a
     /// consumer must accept it.
     pub fn requirements(&self) -> BTreeSet<LicenseRequirement> {
-        if let Some(expression) = self.expression {
-            if let Ok(expr) = parse_expression(expression) {
-                let reqs: BTreeSet<LicenseRequirement> = expr
-                    .requirements()
-                    .map(|r| to_requirement(&r.req))
-                    .collect();
-                if !reqs.is_empty() {
-                    return reqs;
-                }
-            }
-        }
-        self.ids.iter().map(|id| flat_requirement(id)).collect()
+        let (expression, mut requirements) = self.parts();
+        requirements.extend(
+            expression
+                .iter()
+                .flat_map(|e| e.requirements())
+                .map(|r| to_requirement(&r.req)),
+        );
+        requirements
     }
 
-    /// returns the minimal requirement sets that satisfy the licensing, or
-    /// `None` when the expression expands past `MAX_CHOICES`.
+    /// returns the minimal requirement sets that satisfy the licensing, in
+    /// current spelling, or `None` when the expression expands past `MAX_CHOICES`.
     fn choices(&self) -> Option<Choices> {
-        if let Some(expression) = self.expression {
-            if let Ok(expr) = parse_expression(expression) {
-                return expression_choices(&expr);
-            }
-        }
-        Some(BTreeSet::from([self
-            .ids
-            .iter()
-            .map(|id| flat_requirement(id))
-            .collect()]))
+        let (expression, beside) = self.parts();
+        let choices = match expression {
+            Some(expression) => expression_choices(&expression)?,
+            None => BTreeSet::from([BTreeSet::new()]),
+        };
+        let with_beside = |mut choice: BTreeSet<_>| {
+            choice.extend(beside.iter().map(LicenseRequirement::current_spelling));
+            choice
+        };
+        Some(minimal_sets(choices.into_iter().map(with_beside).collect()))
     }
 
     /// returns the copyleft identifiers no satisfying choice can avoid.
@@ -914,7 +929,7 @@ impl<'a> Licensing<'a> {
                 choice
                     .into_iter()
                     .filter(|r| is_copyleft_license(&r.license))
-                    .map(|r| current_gnu_id(&r.license))
+                    .map(|r| r.license)
                     .collect()
             })
             .collect();
@@ -943,14 +958,16 @@ fn minimal_sets<T: Ord + Clone>(sets: BTreeSet<BTreeSet<T>>) -> BTreeSet<BTreeSe
         .collect()
 }
 
-/// expands a parsed expression into its minimal satisfying requirement sets.
+/// expands a parsed expression into its minimal satisfying requirement sets,
+/// in current spelling.
 fn expression_choices(expr: &spdx::Expression) -> Option<Choices> {
     let mut stack: Vec<Choices> = Vec::new();
 
     for node in expr.iter() {
         match node {
             spdx::expression::ExprNode::Req(req) => {
-                stack.push(BTreeSet::from([BTreeSet::from([to_requirement(&req.req)])]));
+                let req = to_requirement(&req.req).current_spelling();
+                stack.push(BTreeSet::from([BTreeSet::from([req])]));
             }
             spdx::expression::ExprNode::Op(op) => {
                 let rhs = stack.pop()?;
@@ -1000,7 +1017,9 @@ pub fn licensings_equivalent(a: Licensing<'_>, b: Licensing<'_>) -> bool {
     match (a.choices(), b.choices()) {
         (Some(x), Some(y)) => x == y,
         _ => match (a.expression, b.expression) {
-            (Some(x), Some(y)) => license_expressions_equivalent(x, y),
+            (Some(x), Some(y)) => {
+                a.parts().1 == b.parts().1 && license_expressions_equivalent(x, y)
+            }
             _ => false,
         },
     }
@@ -1072,9 +1091,10 @@ pub fn copyleft_obligations_added(old: Licensing<'_>, new: Licensing<'_>) -> BTr
 /// reports whether two SPDX license expressions impose the same obligations.
 ///
 /// spelling that does not change which licenses satisfy the expression —
-/// redundant parentheses, whitespace, operand order — is not a difference;
-/// `AND` against `OR`, `WITH` exceptions and `+` are. an expression too wide to
-/// expand compares by parse tree, and one that fails to parse as a plain string.
+/// redundant parentheses, whitespace, operand order, a deprecated GNU id for its
+/// current one — is not a difference; `AND` against `OR`, `WITH` exceptions and
+/// `+` are. an expression too wide to expand compares by parse tree, and one that
+/// fails to parse as a plain string.
 ///
 /// # Example
 ///
@@ -1396,7 +1416,8 @@ mod tests {
         assert!(licensing("MIT OR Apache-2.0", &ids).satisfiable(only_mit));
         assert!(!licensing("MIT AND Apache-2.0", &ids).satisfiable(only_mit));
         assert!(licensing("mit OR Apache-2.0", &ids).satisfiable(only_mit));
-        assert!(licensing("MIT OR GPL-2.0", &ids).satisfiable(only_mit));
+        let deprecated: BTreeSet<String> = ["GPL-2.0".into(), "MIT".into()].into();
+        assert!(licensing("MIT OR GPL-2.0", &deprecated).satisfiable(only_mit));
 
         let nested: BTreeSet<String> =
             ["Apache-2.0".into(), "BSD-3-Clause".into(), "MIT".into()].into();
@@ -1412,6 +1433,46 @@ mod tests {
         let ids: BTreeSet<String> = ["Apache-2.0".into(), "MIT".into()].into();
         assert!(!Licensing::from_ids(&ids).satisfiable(|r| r.license == "MIT"));
         assert!(Licensing::from_ids(&ids).satisfiable(|_| true));
+    }
+
+    #[test]
+    fn test_licensing_requires_an_id_the_expression_does_not_name() {
+        let beside = |text: &str| -> BTreeSet<String> {
+            ["GPL-3.0-only".into(), "MIT".into(), text.into()].into()
+        };
+        let (acme, other) = (beside("Acme License"), beside("Other License"));
+        let choice = licensing("MIT OR GPL-3.0-only", &acme);
+
+        assert!(choice.satisfiable(|r| r.license != "GPL-3.0-only"));
+        assert!(!choice.satisfiable(|r| r.license == "MIT"));
+        assert_eq!(choice.requirements().len(), 3);
+        for (changed, ids) in [
+            ("MIT AND GPL-3.0-only", &acme),
+            ("MIT OR GPL-3.0-only", &other),
+        ] {
+            assert!(!licensings_equivalent(choice, licensing(changed, ids)));
+        }
+    }
+
+    #[test]
+    fn test_licensing_does_not_require_an_id_the_expression_spells_another_way() {
+        for (term, id) in [
+            ("GPL-2.0+", "GPL-2.0-or-later"),
+            ("GPL-2.0", "gpl-2.0-only"),
+            ("Apache-2.0+", "Apache-2.0"),
+            (
+                "GPL-2.0-with-classpath-exception",
+                "GPL-2.0-only WITH Classpath-exception-2.0",
+            ),
+            ("GPL-2.0-only WITH AdditionRef-x", "GPL-2.0-only"),
+            ("DocumentRef-d:LicenseRef-x", "DocumentRef-d:LicenseRef-x"),
+            ("ISC", "MIT OR isc"),
+        ] {
+            let ids = BTreeSet::from(["MIT".to_string(), id.to_string()]);
+            let expression = format!("MIT OR {term}");
+            let choice = licensing(&expression, &ids);
+            assert!(choice.satisfiable(|r| r.license == "MIT"), "{term}");
+        }
     }
 
     #[test]
@@ -1686,6 +1747,10 @@ mod tests {
             "GPL-2.0-only",
             "GPL-2.0-only WITH Classpath-exception-2.0"
         ));
+        assert!(license_expressions_equivalent(
+            "(GPL-3.0 AND MIT) OR GPL-3.0-only",
+            "GPL-3.0"
+        ));
         assert!(license_expressions_equivalent("Custom Text", "Custom Text"));
         assert!(!license_expressions_equivalent("Custom Text", "Other Text"));
     }
@@ -1718,6 +1783,12 @@ mod tests {
                 ids: &ids,
             },
             Licensing::from_ids(&ids)
+        ));
+        let mut beside = ids.clone();
+        beside.insert("Acme License".into());
+        assert!(!licensings_equivalent(
+            licensing(wide, &ids),
+            licensing(wide, &beside)
         ));
     }
 
@@ -1789,6 +1860,34 @@ mod tests {
             },
             Licensing::from_ids(&apache)
         ));
+    }
+
+    #[test]
+    fn test_licensings_equivalent_ignores_a_respelled_id() {
+        for (a, b, equivalent) in [
+            ("GPL-3.0", "GPL-3.0-only", true),
+            ("GPL-3.0", "GPL-3.0-or-later", false),
+            (
+                "GPL-2.0-with-classpath-exception",
+                "GPL-2.0-only WITH Classpath-exception-2.0",
+                true,
+            ),
+            ("GPL-2.0-with-classpath-exception", "GPL-2.0-only", false),
+            ("mit", "MIT", true),
+            ("BSD and mit", "BSD and MIT", false),
+        ] {
+            let ids = [a, b].map(|id| BTreeSet::from([id.to_string()]));
+            assert_eq!(
+                licensings_equivalent(Licensing::from_ids(&ids[0]), Licensing::from_ids(&ids[1])),
+                equivalent,
+                "ids {a} and {b}"
+            );
+            assert_eq!(
+                license_expressions_equivalent(a, b),
+                equivalent,
+                "expressions {a} and {b}"
+            );
+        }
     }
 
     #[test]

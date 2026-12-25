@@ -138,19 +138,21 @@ expression the sbom declared, so the operators decide the verdict:
 
 components whose sbom declares no expression — free-text names, `LicenseRef-`
 identifiers, or per-license `id`/`name` entries — are gated on their identifier
-set, where every identifier applies.
+set, where every identifier applies. a cyclonedx `name` or `id` that holds an
+expression itself, such as `GPL-2.0-only AND BSD-3-Clause`, is read as one, and
+every other entry of its list applies as well.
 
 a license change is reported when the two sides are satisfied by different sets
-of licenses, and only then. reordering operands and adding parentheses are not
-changes, and neither is spelling out a conjunction the other side leaves as a
-bare identifier set; losing an `OR` alternative is, including when
-`MIT OR GPL-3.0-only` collapses into a bare `MIT`/`GPL-3.0-only` pair that no
-longer offers the choice.
+of licenses, and only then. reordering operands, adding parentheses and
+respelling a GNU id are not changes, and neither is spelling out a conjunction
+the other side leaves as a bare identifier set; losing an `OR` alternative is,
+including when `MIT OR GPL-3.0-only` collapses into a bare `MIT`/`GPL-3.0-only`
+pair that no longer offers the choice.
 
 an expression that expands to more than 64 alternatives is compared by its parse
-tree instead: reordering its operands does count as a change, and
-`--fail-on copyleft-added` falls back to naming every copyleft license it
-mentions that the old side did not already force.
+tree instead: reordering its operands or respelling a GNU id does count as a
+change, and `--fail-on copyleft-added` falls back to naming every copyleft
+license it mentions that the old side did not already force.
 
 ## checksum gating
 
