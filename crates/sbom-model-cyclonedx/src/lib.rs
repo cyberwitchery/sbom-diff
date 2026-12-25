@@ -1904,7 +1904,6 @@ mod tests {
                 Some("(MIT OR ISC) AND (Zlib)"),
                 &["ISC", "MIT", "Zlib"],
             ),
-            // a name or an id that holds an expression
             (
                 &[
                     ("id", "MIT", ""),
