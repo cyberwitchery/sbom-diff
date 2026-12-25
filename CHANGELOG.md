@@ -7,6 +7,8 @@
 - when a CycloneDX component's `licenses` mark some entries `"acknowledgement": "concluded"`, only those are read, as the SPDX reader prefers the concluded license; one that concludes `NOASSERTION` or `NONE` does not count, as there. in a 1.6 document every entry applied, so `--deny-license` could fire on a license that was only declared
 - a CycloneDX `licenses` list that holds an expression beside other entries, as 1.7 allows, keeps the choice the expression offers: `MIT OR GPL-3.0-only` beside `Apache-2.0` passes `--deny-license GPL-3.0-only`. a list that also holds a free-text `license.name` still reads as if every id applied
 - a CycloneDX 1.7 `versionRange` is not compared, and a warning says so
+- fix an SPDX expression in a CycloneDX `license.name`, where syft puts it when the package has another license as well, reading as one unknown license: `--deny-license GPL-2.0-only` and `--fail-on copyleft-added` passed on `GPL-2.0-only AND BSD-3-Clause`, and `--allow-license MIT` failed on `MIT OR GPL-3.0-only`
+- fix a license written another way counting as a license change, in the report and under `--fail-on license-changed`: `GPL-3.0` to `GPL-3.0-only`, `GPL-2.0+` to `GPL-2.0-or-later`, or a `license.name` of `mit` to `MIT`
 - fix a valid CycloneDX 1.3 or 1.4 XML document printing a warning that it failed to parse as a later version
 - fix a CycloneDX 1.5 JSON document with an `evidence.callstack` that has no `frames` failing to load
 - removed from `sbom-model-cyclonedx`: `Error::XmlRewrite`

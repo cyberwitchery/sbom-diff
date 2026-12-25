@@ -1151,16 +1151,15 @@ impl Differ {
             ));
         }
 
-        if old.licenses != new.licenses {
-            changes.push(FieldChange::License(
-                old.licenses.clone(),
-                new.licenses.clone(),
-            ));
-        } else if !licensings_equivalent(old.licensing(), new.licensing()) {
-            changes.push(FieldChange::LicenseExpression(
-                old.license_expression.clone(),
-                new.license_expression.clone(),
-            ));
+        if !licensings_equivalent(old.licensing(), new.licensing()) {
+            changes.push(if old.licenses != new.licenses {
+                FieldChange::License(old.licenses.clone(), new.licenses.clone())
+            } else {
+                FieldChange::LicenseExpression(
+                    old.license_expression.clone(),
+                    new.license_expression.clone(),
+                )
+            });
         }
 
         if old.supplier != new.supplier {
