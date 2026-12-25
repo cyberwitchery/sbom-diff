@@ -2654,6 +2654,29 @@ fn deeply_nested_xml_is_an_error_and_not_a_crash() {
 }
 
 #[test]
+#[cfg(unix)]
+fn the_deepest_accepted_document_reads_with_a_small_main_stack() {
+    let path = std::env::temp_dir().join("sbom-diff-cli-test-nested-components.json");
+    let mut component = r#"{"type":"library","name":"a"}"#.to_string();
+    for _ in 1..63 {
+        component = format!(r#"{{"type":"library","name":"a","components":[{component}]}}"#);
+    }
+    let sbom =
+        format!(r#"{{"bomFormat":"CycloneDX","specVersion":"1.7","components":[{component}]}}"#);
+    std::fs::write(&path, sbom).unwrap();
+    // windows gives the main thread 1 MB
+    let out = Command::new("sh")
+        .args(["-c", r#"ulimit -s 1024 && exec "$0" "$@""#])
+        .arg(env!("CARGO_BIN_EXE_sbom-diff"))
+        .args([&path, &path])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
 fn license_gates_read_deprecated_ids_and_a_gnu_plus_inside_an_expression() {
     let dir = std::env::temp_dir().join("sbom-diff-cli-test-deprecated-license-ids");
     std::fs::create_dir_all(&dir).unwrap();
@@ -3037,9 +3060,10 @@ fn spdx_tag_value_empty_license_expression_does_not_abort_the_run() {
 }
 
 #[test]
-fn a_cyclonedx_1_6_document_diffs_against_its_1_5_downgrade_as_unchanged() {
+fn a_newer_cyclonedx_document_diffs_against_its_1_5_downgrade_as_unchanged() {
     for (old, new) in [
         ("cyclonedx-1.6-as-1.5.json", "cyclonedx-1.6.json"),
+        ("cyclonedx-1.6-as-1.5.json", "cyclonedx-1.7.json"),
         ("cyclonedx-1.6-as-1.5.cdx.xml", "cyclonedx-1.6.cdx.xml"),
     ] {
         let out = sbom_diff()
@@ -3071,35 +3095,17 @@ fn a_cyclonedx_1_6_document_diffs_against_its_1_5_downgrade_as_unchanged() {
 }
 
 #[test]
-fn a_cyclonedx_1_6_document_warns_that_it_was_read_as_1_5() {
-    for name in ["cyclonedx-1.6.json", "cyclonedx-1.6.cdx.xml"] {
-        let out = sbom_diff()
-            .arg(fixture(name))
-            .arg(fixture(name))
-            .output()
-            .unwrap();
-
-        assert_eq!(out.status.code(), Some(0));
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains("specVersion 1.6 document read under 1.5 rules"),
-            "{name}: {stderr}"
-        );
-    }
-}
-
-#[test]
-fn a_cyclonedx_1_7_document_is_still_refused() {
+fn an_unknown_cyclonedx_version_is_refused_by_name() {
     let out = sbom_diff()
-        .arg(fixture("cyclonedx-1.6.json"))
         .arg(fixture("cyclonedx-1.7.json"))
+        .arg(fixture("cyclonedx-2.0.json"))
         .output()
         .unwrap();
 
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("unsupported CycloneDX specVersion '1.7'") && stderr.contains("1.3–1.6"),
+        stderr.contains("unsupported CycloneDX specVersion '2.0'") && stderr.contains("1.3–1.7"),
         "{stderr}"
     );
 }

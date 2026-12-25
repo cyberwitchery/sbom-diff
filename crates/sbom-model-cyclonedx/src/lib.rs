@@ -1,8 +1,10 @@
 #![doc = include_str!("../readme.md")]
 
+use cyclonedx_bom::models::bom::SpecVersion;
+use cyclonedx_bom::models::license::{LicenseAcknowledgement, LicenseChoice, LicenseIdentifier};
 use sbom_model::{
-    canonical_algorithm_name, canonical_license_case, parse_license_expression, Component,
-    ComponentId, DependencyKind, Sbom,
+    canonical_algorithm_name, canonical_license_case, is_spdx_expression, parse_license_expression,
+    Component, ComponentId, DependencyKind, Sbom,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -14,18 +16,15 @@ pub enum Error {
     /// the JSON structure doesn't match the CycloneDX schema.
     #[error("CycloneDX JSON parse error: {0}")]
     Parse(#[from] cyclonedx_bom::errors::JsonReadError),
-    /// XML parsing failed for all attempted spec versions.
-    #[error("CycloneDX XML failed all spec versions:\n{0}")]
+    /// the XML structure doesn't match the CycloneDX schema.
+    #[error("CycloneDX XML parse error: {0}")]
     XmlParseAllVersions(String),
     /// the CycloneDX document version is not supported.
-    #[error("unsupported CycloneDX specVersion '{version}': only 1.3–1.6 is supported")]
+    #[error("unsupported CycloneDX specVersion '{version}': only 1.3–1.7 is supported")]
     UnsupportedVersion {
         /// the version string found in the document.
         version: String,
     },
-    /// a CycloneDX XML document could not be re-encoded for the 1.5 reader.
-    #[error("CycloneDX XML rewrite failed: {0}")]
-    XmlRewrite(String),
     /// an I/O error occurred while reading the input.
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
@@ -33,15 +32,6 @@ pub enum Error {
     #[error("Normalization error: {0}")]
     Normalization(String),
 }
-
-/// spec versions the `cyclonedx-bom` crate (0.8) can deserialize.
-const NATIVE_SPEC_VERSIONS: &[&str] = &["1.3", "1.4", "1.5"];
-
-/// spec versions read under [`READ_AS_SPEC_VERSION`]'s rules, with a warning.
-const DOWNGRADED_SPEC_VERSIONS: &[&str] = &["1.6"];
-
-/// the spec version a [`DOWNGRADED_SPEC_VERSIONS`] document is handed to the library as.
-const READ_AS_SPEC_VERSION: &str = "1.5";
 
 /// the CycloneDX XML namespace, without its trailing spec version.
 const XML_NS_PREFIX: &str = "http://cyclonedx.org/schema/bom/";
@@ -71,8 +61,7 @@ const MAX_XML_DEPTH: usize = 128;
 
 /// parser for CycloneDX documents.
 ///
-/// converts CycloneDX 1.3-1.6 JSON and XML into the format-agnostic [`Sbom`] type.
-/// 1.6 documents are read under 1.5 rules and carry a warning saying so.
+/// converts CycloneDX 1.3-1.7 JSON and XML into the format-agnostic [`Sbom`] type.
 pub struct CycloneDxReader;
 
 impl CycloneDxReader {
@@ -103,38 +92,23 @@ impl CycloneDxReader {
         let mut value: serde_json::Value =
             serde_json::from_slice(buf).map_err(cyclonedx_bom::errors::JsonReadError::from)?;
 
-        let version = Self::check_cyclonedx_version(&value)?;
-        let downgraded = version
-            .as_deref()
-            .is_some_and(|v| DOWNGRADED_SPEC_VERSIONS.contains(&v));
-
-        if downgraded {
-            if let Some(object) = value.as_object_mut() {
-                object.insert(
-                    "specVersion".to_string(),
-                    serde_json::Value::String(READ_AS_SPEC_VERSION.to_string()),
-                );
-            }
-            Self::strip_evidence(&mut value);
+        // absent, or not a string — let the parser produce the error.
+        if let Some(version) = value.get("specVersion").and_then(|v| v.as_str()) {
+            Self::spec_version(version)?;
         }
         if let Some(bom) = value.as_object_mut() {
             bom.entry("version").or_insert(1.into());
+            // not in this model, and `cyclonedx-bom` refuses some valid ones.
+            bom.remove("declarations");
+            bom.remove("definitions");
         }
         Self::normalize(&mut value, false);
-        let bom = cyclonedx_bom::prelude::Bom::parse_json_value(value)?;
-
-        let mut sbom = Self::bom_to_sbom(bom)?;
-        if downgraded {
-            sbom.warnings
-                .push(Self::downgrade_warning(version.as_deref().unwrap_or("")));
-        }
-        Ok(sbom)
+        Self::bom_to_sbom(cyclonedx_bom::prelude::Bom::parse_json_value(value)?)
     }
 
     /// parses a CycloneDX XML document from a byte slice.
     ///
-    /// tries spec versions 1.5, 1.4, and 1.3 in order, returning the first
-    /// successful parse. a 1.6 document is read under 1.5 rules instead.
+    /// the spec version is read from the root element's namespace.
     ///
     /// # Example
     ///
@@ -145,115 +119,35 @@ impl CycloneDxReader {
     /// let sbom = CycloneDxReader::read_xml(&xml).unwrap();
     /// ```
     pub fn read_xml(data: &[u8]) -> Result<Sbom, Error> {
-        use cyclonedx_bom::models::bom::SpecVersion;
-        use std::fmt::Write;
-
-        let version = Self::check_cyclonedx_version_xml(data)?;
-        Self::check_xml_depth(data)?;
-        let downgraded = version
+        let version = match Self::xml_root_namespace(data)
             .as_deref()
-            .is_some_and(|v| DOWNGRADED_SPEC_VERSIONS.contains(&v));
-
-        let rewritten;
-        let data = if let Some(from) = version.as_deref().filter(|_| downgraded) {
-            rewritten = Self::rewrite_xml_namespace(data, from)?;
-            rewritten.as_slice()
-        } else {
-            data
+            .and_then(|namespace| namespace.strip_prefix(XML_NS_PREFIX))
+        {
+            Some(version) => Self::spec_version(version)?,
+            // not a CycloneDX namespace — let the parser produce the error.
+            None => SpecVersion::V1_7,
         };
-
-        let versions: &[(&str, SpecVersion)] = if downgraded {
-            &[(READ_AS_SPEC_VERSION, SpecVersion::V1_5)]
-        } else {
-            &[
-                ("1.5", SpecVersion::V1_5),
-                ("1.4", SpecVersion::V1_4),
-                ("1.3", SpecVersion::V1_3),
-            ]
-        };
-        let mut errors = Vec::new();
-        for (label, spec_version) in versions.iter().copied() {
-            match cyclonedx_bom::prelude::Bom::parse_from_xml_with_version(data, spec_version) {
-                Ok(bom) => {
-                    let mut sbom = Self::bom_to_sbom(bom)?;
-                    if !errors.is_empty() {
-                        let tried: Vec<_> = errors.iter().map(|(l, _)| format!("v{l}")).collect();
-                        sbom.warnings.push(format!(
-                            "CycloneDX: XML parsed as v{} after failing {}",
-                            label,
-                            tried.join(", ")
-                        ));
-                    }
-                    if downgraded {
-                        sbom.warnings
-                            .push(Self::downgrade_warning(version.as_deref().unwrap_or("")));
-                    }
-                    return Ok(sbom);
-                }
-                Err(e) => errors.push((label, e)),
-            }
-        }
-        let mut msg = String::new();
-        for (label, err) in &errors {
-            writeln!(msg, "  v{label}: {err}").unwrap();
-        }
-        Err(Error::XmlParseAllVersions(msg.trim_end().to_string()))
+        Self::check_xml_depth(data)?;
+        let bom = cyclonedx_bom::prelude::Bom::parse_from_xml_with_version(data, version)
+            .map_err(|e| Error::XmlParseAllVersions(e.to_string()))?;
+        Self::bom_to_sbom(bom)
     }
 
-    /// disclosure for a document read below the spec version it declares.
-    fn downgrade_warning(version: &str) -> String {
-        format!(
-            "CycloneDX: specVersion {version} document read under {READ_AS_SPEC_VERSION} rules. \
-             component name, version, supplier, purl, description, licenses and hashes, the \
-             metadata timestamp, tools and authors, and the dependency graph are unchanged \
-             between the two and are read in full; fields {version} adds are dropped, including \
-             component authors, manufacturer, omniborId, swhid and tags, license acknowledgement, \
-             cryptoProperties, and the declarations and definitions sections. component evidence, \
-             which both revisions have, is dropped as well"
-        )
+    /// the spec version a document declares, if this crate reads it.
+    fn spec_version(version: &str) -> Result<SpecVersion, Error> {
+        version.parse().map_err(|_| Error::UnsupportedVersion {
+            version: version.to_string(),
+        })
     }
 
-    /// pre-check the `specVersion` field in a CycloneDX JSON document.
-    ///
-    /// returns the version when it is one this crate reads, `None` when the
-    /// document has none to check, and an error otherwise.
-    fn check_cyclonedx_version(value: &serde_json::Value) -> Result<Option<String>, Error> {
-        // absent, or not a string — let the full parser produce the error.
-        let Some(version) = value.get("specVersion").and_then(serde_json::Value::as_str) else {
-            return Ok(None);
-        };
-
-        if NATIVE_SPEC_VERSIONS.contains(&version) || DOWNGRADED_SPEC_VERSIONS.contains(&version) {
-            Ok(Some(version.to_string()))
-        } else {
-            Err(Error::UnsupportedVersion {
-                version: version.to_string(),
-            })
-        }
-    }
-
-    /// removes every `evidence` member: 1.6 widens `evidence.identity` to an
-    /// array, which the 1.5 model refuses rather than ignores.
-    fn strip_evidence(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Object(members) => {
-                members.remove("evidence");
-                for member in members.values_mut() {
-                    Self::strip_evidence(member);
-                }
-            }
-            serde_json::Value::Array(items) => items.iter_mut().for_each(Self::strip_evidence),
-            _ => {}
-        }
-    }
-
-    /// fills the schema defaults `cyclonedx-bom` requires a value for, and
-    /// removes component `data` and `modelCard`, which it models more narrowly.
+    /// fills the schema defaults `cyclonedx-bom` requires a value for, and removes
+    /// component `data`, `evidence` and `modelCard`, which it models more narrowly.
     fn normalize(value: &mut serde_json::Value, component: bool) {
         match value {
             serde_json::Value::Object(members) => {
                 if component {
                     members.remove("data");
+                    members.remove("evidence");
                     members.remove("modelCard");
                 }
                 for (key, member) in members.iter_mut() {
@@ -286,30 +180,6 @@ impl CycloneDxReader {
         }
     }
 
-    /// pre-check the CycloneDX namespace version in an XML document.
-    ///
-    /// the version is read from the root element's namespace.
-    fn check_cyclonedx_version_xml(data: &[u8]) -> Result<Option<String>, Error> {
-        let Some(namespace) = Self::xml_root_namespace(data) else {
-            return Ok(None);
-        };
-        // not a CycloneDX namespace, or no version after it — let the parser handle it.
-        let Some(version) = namespace
-            .strip_prefix(XML_NS_PREFIX)
-            .filter(|v| !v.is_empty())
-        else {
-            return Ok(None);
-        };
-
-        if NATIVE_SPEC_VERSIONS.contains(&version) || DOWNGRADED_SPEC_VERSIONS.contains(&version) {
-            Ok(Some(version.to_string()))
-        } else {
-            Err(Error::UnsupportedVersion {
-                version: version.to_string(),
-            })
-        }
-    }
-
     /// refuses a document whose elements nest deeper than [`MAX_XML_DEPTH`].
     fn check_xml_depth(data: &[u8]) -> Result<(), Error> {
         let mut depth = 0;
@@ -323,7 +193,7 @@ impl CycloneDxReader {
             }
             if depth > MAX_XML_DEPTH {
                 return Err(Error::XmlParseAllVersions(format!(
-                    "  elements are nested more than {MAX_XML_DEPTH} deep"
+                    "elements are nested more than {MAX_XML_DEPTH} deep"
                 )));
             }
         }
@@ -354,91 +224,6 @@ impl CycloneDxReader {
             }
         }
         None
-    }
-
-    /// re-encodes an XML document with the CycloneDX namespace `from` replaced
-    /// by [`READ_AS_SPEC_VERSION`]'s, dropping the `<provides>` children of
-    /// `<dependency>`, which that version lacks.
-    ///
-    /// only namespace declarations are rewritten; element text and attribute
-    /// values are untouched.
-    fn rewrite_xml_namespace(data: &[u8], from: &str) -> Result<Vec<u8>, Error> {
-        use std::borrow::Cow;
-
-        let from = format!("{XML_NS_PREFIX}{from}");
-        let to = format!("{XML_NS_PREFIX}{READ_AS_SPEC_VERSION}");
-        let is = |name: &xml::name::OwnedName, local: &str| {
-            name.local_name == local && name.namespace.as_deref() == Some(from.as_str())
-        };
-
-        let mut out = Vec::new();
-        {
-            let mut writer = xml::EmitterConfig::new()
-                .perform_indent(false)
-                .write_document_declaration(true)
-                .create_writer(&mut out);
-
-            let mut is_dependency = Vec::new();
-            let mut dropped = 0usize;
-            for event in xml::EventReader::new(data) {
-                let event = event.map_err(|e| Error::XmlRewrite(e.to_string()))?;
-                match &event {
-                    xml::reader::XmlEvent::StartElement { name, .. } => {
-                        if dropped > 0
-                            || (is_dependency.last() == Some(&true) && is(name, "provides"))
-                        {
-                            dropped += 1;
-                            continue;
-                        }
-                        is_dependency.push(is(name, "dependency"));
-                    }
-                    xml::reader::XmlEvent::EndElement { .. } if dropped > 0 => {
-                        dropped -= 1;
-                        continue;
-                    }
-                    xml::reader::XmlEvent::EndElement { .. } => {
-                        is_dependency.pop();
-                    }
-                    _ if dropped > 0 => continue,
-                    _ => {}
-                }
-                let rewritten = match &event {
-                    xml::reader::XmlEvent::StartDocument {
-                        version,
-                        standalone,
-                        ..
-                    } => Some(xml::writer::XmlEvent::StartDocument {
-                        version: *version,
-                        encoding: Some("UTF-8"),
-                        standalone: *standalone,
-                    }),
-                    xml::reader::XmlEvent::StartElement {
-                        name,
-                        attributes,
-                        namespace,
-                    } => {
-                        let mut namespace = namespace.clone();
-                        for uri in namespace.0.values_mut() {
-                            if *uri == from {
-                                to.clone_into(uri);
-                            }
-                        }
-                        Some(xml::writer::XmlEvent::StartElement {
-                            name: name.borrow(),
-                            attributes: attributes.iter().map(|a| a.borrow()).collect(),
-                            namespace: Cow::Owned(namespace),
-                        })
-                    }
-                    other => other.as_writer_event(),
-                };
-                if let Some(rewritten) = rewritten {
-                    writer
-                        .write(rewritten)
-                        .map_err(|e| Error::XmlRewrite(e.to_string()))?;
-                }
-            }
-        }
-        Ok(out)
     }
 
     /// maps a CycloneDX component scope to a [`DependencyKind`].
@@ -578,6 +363,57 @@ impl CycloneDxReader {
         Ok(sbom)
     }
 
+    /// reads the `concluded` entries, or all if none is or they conclude nothing
+    /// (`NOASSERTION`, `NONE`). an expression beside other entries is joined to
+    /// them with `AND`, if all of them are SPDX.
+    fn read_licenses(entries: &[LicenseChoice], comp: &mut Component) {
+        let is_concluded = |entry: &&LicenseChoice| {
+            let (acknowledgement, license) = match entry {
+                LicenseChoice::License(l) => match &l.license_identifier {
+                    LicenseIdentifier::Name(n) => (&l.acknowledgement, n.to_string()),
+                    LicenseIdentifier::SpdxId(id) => (&l.acknowledgement, id.to_string()),
+                },
+                LicenseChoice::Expression(e) => (&e.acknowledgement, e.to_string()),
+            };
+            *acknowledgement == Some(LicenseAcknowledgement::Concluded)
+                && !matches!(license.as_str(), "NOASSERTION" | "NONE")
+        };
+        let mut read: Vec<_> = entries.iter().filter(is_concluded).collect();
+        if read.is_empty() {
+            read = entries.iter().collect();
+        }
+
+        let mut terms = Vec::new();
+        for entry in &read {
+            match entry {
+                LicenseChoice::License(l) => {
+                    let license = match &l.license_identifier {
+                        LicenseIdentifier::Name(n) => n.to_string(),
+                        LicenseIdentifier::SpdxId(id) => canonical_license_case(&id.to_string()),
+                    };
+                    terms.push(license.clone());
+                    comp.licenses.insert(license);
+                }
+                LicenseChoice::Expression(e) => {
+                    terms.push(e.to_string());
+                    comp.licenses
+                        .extend(parse_license_expression(&e.to_string()));
+                }
+            }
+        }
+
+        comp.license_expression = match read.as_slice() {
+            [LicenseChoice::Expression(e)] => Some(e.to_string()),
+            read if read
+                .iter()
+                .any(|entry| matches!(entry, LicenseChoice::Expression(_))) =>
+            {
+                Some(format!("({})", terms.join(") AND ("))).filter(|e| is_spdx_expression(e))
+            }
+            _ => None,
+        };
+    }
+
     fn collect_components(
         cdx_components: &[cyclonedx_bom::models::component::Component],
         sbom: &mut Sbom,
@@ -648,30 +484,7 @@ impl CycloneDxReader {
             }
 
             if let Some(licenses) = &cdx_comp.licenses {
-                if let [cyclonedx_bom::models::license::LicenseChoice::Expression(e)] =
-                    licenses.0.as_slice()
-                {
-                    comp.license_expression = Some(e.to_string());
-                }
-                for license_choice in &licenses.0 {
-                    match license_choice {
-                        cyclonedx_bom::models::license::LicenseChoice::License(l) => {
-                            let s = match &l.license_identifier {
-                                cyclonedx_bom::models::license::LicenseIdentifier::Name(n) => {
-                                    n.to_string()
-                                }
-                                cyclonedx_bom::models::license::LicenseIdentifier::SpdxId(id) => {
-                                    canonical_license_case(&id.to_string())
-                                }
-                            };
-                            comp.licenses.insert(s);
-                        }
-                        cyclonedx_bom::models::license::LicenseChoice::Expression(e) => {
-                            comp.licenses
-                                .extend(parse_license_expression(&e.to_string()));
-                        }
-                    }
-                }
+                Self::read_licenses(&licenses.0, &mut comp);
             }
 
             if let Some(hashes) = &cdx_comp.hashes {
@@ -681,6 +494,17 @@ impl CycloneDxReader {
                         h.content.0.clone(),
                     );
                 }
+            }
+
+            // one warning per document
+            const RANGES: &str = "version ranges are not compared";
+            if cdx_comp.version_range.is_some()
+                && !sbom.warnings.iter().any(|w| w.ends_with(RANGES))
+            {
+                sbom.warnings.push(format!(
+                    "CycloneDX: component '{}' has a versionRange instead of a version; {RANGES}",
+                    comp.name,
+                ));
             }
 
             if let Some(existing) = sbom.components.get(&id) {
@@ -705,7 +529,7 @@ mod tests {
 
     #[test]
     fn test_xml_nesting_is_bounded() {
-        for version in ["1.5", "1.6"] {
+        for version in ["1.5", "1.6", "1.7"] {
             let nested = |depth: usize| {
                 let (open, close) = ("<a>".repeat(depth - 1), "</a>".repeat(depth - 1));
                 format!(r#"<bom xmlns="{XML_NS_PREFIX}{version}">{open}{close}</bom>"#)
@@ -878,18 +702,9 @@ mod tests {
 
     #[test]
     fn test_read_xml_invalid() {
-        // a root with no cyclonedx namespace is a parse error under every
-        // version, not an unsupported version
+        // a root with no cyclonedx namespace is a parse error, not an unsupported version
         let err = CycloneDxReader::read_xml(b"<not-a-bom/>".as_slice()).unwrap_err();
-        assert!(
-            matches!(err, Error::XmlParseAllVersions(_)),
-            "expected parse error, not version error: {err}"
-        );
-        let msg = err.to_string();
-        // all three version errors should be present
-        assert!(msg.contains("v1.5:"), "missing v1.5 error: {msg}");
-        assert!(msg.contains("v1.4:"), "missing v1.4 error: {msg}");
-        assert!(msg.contains("v1.3:"), "missing v1.3 error: {msg}");
+        assert!(matches!(err, Error::XmlParseAllVersions(_)), "{err}");
     }
 
     #[test]
@@ -1473,25 +1288,6 @@ mod tests {
     }
 
     #[test]
-    fn test_cyclonedx_16_json_read_with_a_warning() {
-        let json = r#"{
-            "bomFormat": "CycloneDX",
-            "specVersion": "1.6",
-            "version": 1,
-            "components": [
-                {
-                    "type": "library",
-                    "name": "pkg-a",
-                    "version": "1.0.0"
-                }
-            ]
-        }"#;
-        let sbom = CycloneDxReader::read_json(json.as_bytes()).unwrap();
-        assert_eq!(sbom.components.len(), 1);
-        assert_eq!(sbom.warnings, [CycloneDxReader::downgrade_warning("1.6")]);
-    }
-
-    #[test]
     fn test_cyclonedx_13_json_accepted() {
         let json = r#"{
             "bomFormat": "CycloneDX",
@@ -1507,19 +1303,6 @@ mod tests {
         }"#;
         let sbom = CycloneDxReader::read_json(json.as_bytes()).unwrap();
         assert_eq!(sbom.components.len(), 1);
-    }
-
-    #[test]
-    fn test_cyclonedx_16_xml_read_with_a_warning() {
-        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
-<bom xmlns="http://cyclonedx.org/schema/bom/1.6" version="1">
-  <components>
-    <component type="library"><name>pkg-a</name><version>1.0.0</version></component>
-  </components>
-</bom>"#;
-        let sbom = CycloneDxReader::read_xml(xml.as_slice()).unwrap();
-        assert_eq!(sbom.components.len(), 1);
-        assert_eq!(sbom.warnings, [CycloneDxReader::downgrade_warning("1.6")]);
     }
 
     #[test]
@@ -2016,6 +1799,139 @@ mod tests {
     }
 
     #[test]
+    fn test_license_list_entries_combine() {
+        // the entries as (kind, value, acknowledgement), then the expression and ids they read to
+        type Entry = (&'static str, &'static str, &'static str);
+        type Row = (
+            &'static [Entry],
+            Option<&'static str>,
+            &'static [&'static str],
+        );
+        const DUAL: Entry = ("expression", "MIT OR GPL-3.0-only", "");
+        let rows: [Row; 9] = [
+            (
+                &[DUAL, ("id", "Apache-2.0", "")],
+                Some("(MIT OR GPL-3.0-only) AND (Apache-2.0)"),
+                &["Apache-2.0", "GPL-3.0-only", "MIT"],
+            ),
+            (
+                &[("name", "ISC", ""), DUAL],
+                Some("(ISC) AND (MIT OR GPL-3.0-only)"),
+                &["GPL-3.0-only", "ISC", "MIT"],
+            ),
+            (
+                &[DUAL, ("name", "Acme License", "")],
+                None,
+                &["Acme License", "GPL-3.0-only", "MIT"],
+            ),
+            (
+                &[("id", "MIT", ""), ("id", "ISC", "declared")],
+                None,
+                &["ISC", "MIT"],
+            ),
+            (
+                &[
+                    ("id", "GPL-3.0-only", "declared"),
+                    ("id", "MIT", "concluded"),
+                ],
+                None,
+                &["MIT"],
+            ),
+            (
+                &[
+                    ("id", "GPL-3.0-only", "declared"),
+                    ("name", "NOASSERTION", "concluded"),
+                ],
+                None,
+                &["GPL-3.0-only", "NOASSERTION"],
+            ),
+            (
+                &[
+                    ("expression", "NONE", "concluded"),
+                    ("id", "GPL-3.0-only", "declared"),
+                ],
+                None,
+                &["GPL-3.0-only", "NONE"],
+            ),
+            (
+                &[
+                    ("expression", "ISC AND Zlib", "concluded"),
+                    ("expression", "MIT OR GPL-3.0-only", "declared"),
+                ],
+                Some("ISC AND Zlib"),
+                &["ISC", "Zlib"],
+            ),
+            (
+                &[
+                    ("name", "Acme License", ""),
+                    ("expression", "MIT OR ISC", "concluded"),
+                    ("id", "Zlib", "concluded"),
+                ],
+                Some("(MIT OR ISC) AND (Zlib)"),
+                &["ISC", "MIT", "Zlib"],
+            ),
+        ];
+        for (entries, expression, ids) in rows {
+            let (mut json, mut xml) = (Vec::new(), String::new());
+            for (kind, value, acknowledgement) in entries {
+                let mut entry = serde_json::json!({ *kind: value });
+                let mut attribute = String::new();
+                if !acknowledgement.is_empty() {
+                    entry["acknowledgement"] = (*acknowledgement).into();
+                    attribute = format!(r#" acknowledgement="{acknowledgement}""#);
+                }
+                if *kind == "expression" {
+                    json.push(entry);
+                    xml += &format!("<expression{attribute}>{value}</expression>");
+                } else {
+                    json.push(serde_json::json!({ "license": entry }));
+                    xml += &format!("<license{attribute}><{kind}>{value}</{kind}></license>");
+                }
+            }
+            let json = serde_json::json!({
+                "bomFormat": "CycloneDX",
+                "specVersion": "1.7",
+                "components": [{"type": "library", "name": "a", "licenses": json}]
+            });
+            let xml = format!(
+                r#"<bom xmlns="{XML_NS_PREFIX}1.7"><components><component type="library">
+                <name>a</name><licenses>{xml}</licenses></component></components></bom>"#
+            );
+            for sbom in [
+                CycloneDxReader::read_json(json.to_string().as_bytes()).unwrap(),
+                CycloneDxReader::read_xml(xml.as_bytes()).unwrap(),
+            ] {
+                let a = &sbom.components[0];
+                assert_eq!(a.license_expression.as_deref(), expression, "{entries:?}");
+                assert!(a.licenses.iter().eq(ids), "{entries:?}: {:?}", a.licenses);
+            }
+        }
+    }
+
+    #[test]
+    fn test_version_ranges_warn_once() {
+        let external = |name: &str| {
+            serde_json::json!({
+                "type": "library",
+                "name": name,
+                "isExternal": true,
+                "versionRange": "vers:npm/>=1|<2"
+            })
+        };
+        let json = serde_json::json!({
+            "bomFormat": "CycloneDX",
+            "specVersion": "1.7",
+            "components": [external("a"), external("b")]
+        });
+        let sbom = CycloneDxReader::read_json(json.to_string().as_bytes()).unwrap();
+        assert_eq!(sbom.components[0].version, None);
+        assert_eq!(
+            sbom.warnings,
+            ["CycloneDX: component 'a' has a versionRange instead of a version; version ranges are not compared"]
+        );
+    }
+
+    #[test]
     fn test_schema_valid_shapes_cyclonedx_bom_refuses_read_as_if_absent() {
         use serde_json::{json, Value};
         const PROPERTY_HOLDERS: [&str; 4] = [
@@ -2037,7 +1953,7 @@ mod tests {
             }
         }
         type Shape = (&'static str, fn(&mut Value));
-        let shapes: [Shape; 8] = [
+        let shapes: [Shape; 10] = [
             ("no top-level version", |d| {
                 d.as_object_mut().unwrap().remove("version");
             }),
@@ -2059,6 +1975,14 @@ mod tests {
                 let versions = json!([{"range": "vers:npm/<1"}, {"version": "1.0"}]);
                 d["vulnerabilities"] = json!([{"affects": [{"ref": "a", "versions": versions}]}]);
             }),
+            ("evidence with an empty callstack", |d| {
+                set(d, &COMPONENTS, "evidence", json!({"callstack": {}}))
+            }),
+            ("declarations and definitions with several signers", |d| {
+                let signature = json!({"signers": [{"algorithm": "HS256", "value": "x"}]});
+                d["declarations"] = json!({"signature": signature});
+                d["definitions"] = json!({"standards": [{"signature": signature}]});
+            }),
             ("model card datasets", |d| {
                 let datasets = json!([{"ref": "b"}, {"type": "dataset", "sensitiveData": ["PII"]}]);
                 d["components"][0]["modelCard"] =
@@ -2076,9 +2000,8 @@ mod tests {
         let mut a = library("a", "a", "required");
         a["pedigree"] =
             json!({"ancestors": upstream, "descendants": upstream, "variants": upstream});
-        let base = json!({
+        let mut base = json!({
             "bomFormat": "CycloneDX",
-            "specVersion": "1.5",
             "version": 1,
             "metadata": {"component": library("root", "root", "required")},
             "components": [a, library("b", "b", "required")],
@@ -2086,17 +2009,20 @@ mod tests {
             "dependencies": [{"ref": "a", "dependsOn": ["b"]}],
         });
         let read = |doc: &Value| CycloneDxReader::read_json(doc.to_string().as_bytes());
-        let expected = read(&base).unwrap();
-        let misread: Vec<_> = shapes
-            .into_iter()
-            .filter(|(_, add)| {
-                let mut doc = base.clone();
-                add(&mut doc);
-                read(&doc).ok().as_ref() != Some(&expected)
-            })
-            .map(|(shape, _)| shape)
-            .collect();
-        assert_eq!(misread, Vec::<&str>::new());
+        for version in ["1.5", "1.6", "1.7"] {
+            base["specVersion"] = version.into();
+            let expected = read(&base).unwrap();
+            let misread: Vec<_> = shapes
+                .iter()
+                .filter(|(_, add)| {
+                    let mut doc = base.clone();
+                    add(&mut doc);
+                    read(&doc).ok().as_ref() != Some(&expected)
+                })
+                .map(|(shape, _)| shape)
+                .collect();
+            assert_eq!(misread, Vec::<&&str>::new(), "{version}");
+        }
     }
 
     type ServicesReader = fn(&[(&str, &[&str])]) -> Sbom;
