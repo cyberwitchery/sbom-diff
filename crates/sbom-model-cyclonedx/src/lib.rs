@@ -98,6 +98,9 @@ impl CycloneDxReader {
         }
         if let Some(bom) = value.as_object_mut() {
             bom.entry("version").or_insert(1.into());
+            // not in this model, and `cyclonedx-bom` refuses some valid ones.
+            bom.remove("declarations");
+            bom.remove("definitions");
         }
         Self::normalize(&mut value, false);
         Self::bom_to_sbom(cyclonedx_bom::prelude::Bom::parse_json_value(value)?)
@@ -360,15 +363,20 @@ impl CycloneDxReader {
         Ok(sbom)
     }
 
-    /// reads the `concluded` entries, or all if none is. an expression beside
-    /// other entries is joined to them with `AND`, if all of them are SPDX.
+    /// reads the `concluded` entries, or all if none is or they conclude nothing
+    /// (`NOASSERTION`, `NONE`). an expression beside other entries is joined to
+    /// them with `AND`, if all of them are SPDX.
     fn read_licenses(entries: &[LicenseChoice], comp: &mut Component) {
         let is_concluded = |entry: &&LicenseChoice| {
-            let acknowledgement = match entry {
-                LicenseChoice::License(l) => &l.acknowledgement,
-                LicenseChoice::Expression(e) => &e.acknowledgement,
+            let (acknowledgement, license) = match entry {
+                LicenseChoice::License(l) => match &l.license_identifier {
+                    LicenseIdentifier::Name(n) => (&l.acknowledgement, n.to_string()),
+                    LicenseIdentifier::SpdxId(id) => (&l.acknowledgement, id.to_string()),
+                },
+                LicenseChoice::Expression(e) => (&e.acknowledgement, e.to_string()),
             };
             *acknowledgement == Some(LicenseAcknowledgement::Concluded)
+                && !matches!(license.as_str(), "NOASSERTION" | "NONE")
         };
         let mut read: Vec<_> = entries.iter().filter(is_concluded).collect();
         if read.is_empty() {
@@ -1800,7 +1808,7 @@ mod tests {
             &'static [&'static str],
         );
         const DUAL: Entry = ("expression", "MIT OR GPL-3.0-only", "");
-        let rows: [Row; 7] = [
+        let rows: [Row; 9] = [
             (
                 &[DUAL, ("id", "Apache-2.0", "")],
                 Some("(MIT OR GPL-3.0-only) AND (Apache-2.0)"),
@@ -1828,6 +1836,22 @@ mod tests {
                 ],
                 None,
                 &["MIT"],
+            ),
+            (
+                &[
+                    ("id", "GPL-3.0-only", "declared"),
+                    ("name", "NOASSERTION", "concluded"),
+                ],
+                None,
+                &["GPL-3.0-only", "NOASSERTION"],
+            ),
+            (
+                &[
+                    ("expression", "NONE", "concluded"),
+                    ("id", "GPL-3.0-only", "declared"),
+                ],
+                None,
+                &["GPL-3.0-only", "NONE"],
             ),
             (
                 &[
@@ -1929,7 +1953,7 @@ mod tests {
             }
         }
         type Shape = (&'static str, fn(&mut Value));
-        let shapes: [Shape; 9] = [
+        let shapes: [Shape; 10] = [
             ("no top-level version", |d| {
                 d.as_object_mut().unwrap().remove("version");
             }),
@@ -1953,6 +1977,11 @@ mod tests {
             }),
             ("evidence with an empty callstack", |d| {
                 set(d, &COMPONENTS, "evidence", json!({"callstack": {}}))
+            }),
+            ("declarations and definitions with several signers", |d| {
+                let signature = json!({"signers": [{"algorithm": "HS256", "value": "x"}]});
+                d["declarations"] = json!({"signature": signature});
+                d["definitions"] = json!({"standards": [{"signature": signature}]});
             }),
             ("model card datasets", |d| {
                 let datasets = json!([{"ref": "b"}, {"type": "dataset", "sensitiveData": ["PII"]}]);

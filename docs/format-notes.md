@@ -18,7 +18,7 @@ both adapters produce:
 - input formats: json and xml (1.3, 1.4, 1.5, 1.6, 1.7), each read under its own version's rules
 - the xml version is read from the root element's namespace — its default declaration, or the prefix it is bound through when that declaration names no cyclonedx namespace — so the same url in a comment, in element text or in an unrelated attribute is not mistaken for it
 - any other version is refused with an unsupported-version error
-- component `data`, `evidence` and `modelCard` are dropped from json before parsing: this model has no field for them, and `cyclonedx-bom` refuses some documents over them that the schema allows
+- `declarations` and `definitions`, and a component's `data`, `evidence` and `modelCard`, are dropped from json before parsing: this model has no field for them, and `cyclonedx-bom` refuses some documents over them that the schema allows
 - a component with a `versionRange` (1.7) has no `version`, so a changed range is not a change; one warning per document names the first such component
 - purl extraction:
   - source: `component.purl`
@@ -27,7 +27,7 @@ both adapters produce:
 - licences:
   - source: `component.licenses`
   - target: `Component.licenses`
-  - when some entries are marked `"acknowledgement": "concluded"` (1.6 and later), only those are read, as spdx's concluded license is
+  - when some entries are marked `"acknowledgement": "concluded"` (1.6 and later), only those are read, as spdx's concluded license is, unless they say `NOASSERTION` or `NONE`
   - `license.id` / `license.name` entries are copied
   - an expression entry is kept whole as `Component.license_expression`, which the license gates evaluate, and expanded into its individual license ids in `Component.licenses`
   - an expression beside other entries (1.7) is joined with them, `(MIT OR ISC) AND (Zlib)`, as every entry applies; if an entry is not valid spdx, such as a free-text `license.name`, there is no expression and every id applies
