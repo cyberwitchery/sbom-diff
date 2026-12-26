@@ -380,15 +380,27 @@ fn identity_keys_compatible(a: &IdentityKey, b: &IdentityKey) -> bool {
     compatible(&a.0, &b.0) && compatible(&a.1, &b.1)
 }
 
-/// a parseable purl's (type, namespace, name), canonicalised as in the component's id.
-type PurlIdentity = (String, Option<String>, String);
+/// the qualifiers that, with the subpath, tell the variants of a package apart.
+const VARIANT_QUALIFIERS: [&str; 4] = ["arch", "classifier", "platform", "type"];
 
-fn purl_identity(component: &Component) -> Option<PurlIdentity> {
+/// a parseable purl's (type, namespace, name) and variant, canonicalised as in the component's id.
+type PurlIdentity = (String, Option<String>, String, Vec<Option<String>>);
+
+/// the variant is left empty unless `by_variant`.
+fn purl_identity(component: &Component, by_variant: bool) -> Option<PurlIdentity> {
     let purl = component.parsed_purl()?;
+    let mut variant = Vec::new();
+    if by_variant {
+        variant.push(purl.subpath().map(str::to_string));
+        variant.extend(
+            VARIANT_QUALIFIERS.map(|key| purl.qualifiers().get(key).map(|value| value.to_string())),
+        );
+    }
     Some((
         purl.ty().to_string(),
         purl.namespace().map(str::to_string),
         purl.name().to_string(),
+        variant,
     ))
 }
 
@@ -602,29 +614,34 @@ impl Differ {
             }
         }
 
-        // 2. reconciliation by the purl's (type, namespace, name), whatever the name field says.
-        let purl_buckets = |sbom: &Sbom, matched: &HashSet<ComponentId>| {
-            let mut buckets: BTreeMap<PurlIdentity, Vec<ComponentId>> = BTreeMap::new();
-            for (id, comp) in &sbom.components {
-                if matched.contains(id) {
-                    continue;
-                }
-                if let Some(key) = purl_identity(comp) {
-                    buckets.entry(key).or_default().push(id.clone());
-                }
-            }
-            buckets
-        };
-        let old_by_purl = purl_buckets(&old, &matched_old);
+        // 2. reconciliation by the purl's (type, namespace, name), whatever the name field says:
+        // within one variant of a package first, then across what is left of its variants.
         let mut identity_pairs: Vec<(ComponentId, ComponentId)> = Vec::new();
-        for (key, new_ids) in &purl_buckets(&new, &matched_new) {
-            if let Some(old_ids) = old_by_purl.get(key) {
-                identity_pairs.extend(Self::align_by_version(old_ids, new_ids, &old, &new));
+        for by_variant in [true, false] {
+            let purl_buckets = |sbom: &Sbom, matched: &HashSet<ComponentId>| {
+                let mut buckets: BTreeMap<PurlIdentity, Vec<ComponentId>> = BTreeMap::new();
+                for (id, comp) in &sbom.components {
+                    if matched.contains(id) {
+                        continue;
+                    }
+                    if let Some(key) = purl_identity(comp, by_variant) {
+                        buckets.entry(key).or_default().push(id.clone());
+                    }
+                }
+                buckets
+            };
+            let old_by_purl = purl_buckets(&old, &matched_old);
+            let mut pairs = Vec::new();
+            for (key, new_ids) in &purl_buckets(&new, &matched_new) {
+                if let Some(old_ids) = old_by_purl.get(key) {
+                    pairs.extend(Self::align_by_version(old_ids, new_ids, &old, &new));
+                }
             }
-        }
-        for (old_id, new_id) in &identity_pairs {
-            matched_old.insert(old_id.clone());
-            matched_new.insert(new_id.clone());
+            for (old_id, new_id) in &pairs {
+                matched_old.insert(old_id.clone());
+                matched_new.insert(new_id.clone());
+            }
+            identity_pairs.extend(pairs);
         }
 
         // what is left matches by "identity" (name, ecosystem, purl namespace):
