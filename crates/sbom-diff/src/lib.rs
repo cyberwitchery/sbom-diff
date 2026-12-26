@@ -383,24 +383,21 @@ fn identity_keys_compatible(a: &IdentityKey, b: &IdentityKey) -> bool {
 /// the qualifiers that, with the subpath, tell the variants of a package apart.
 const VARIANT_QUALIFIERS: [&str; 4] = ["arch", "classifier", "platform", "type"];
 
-/// a parseable purl's (type, namespace, name) and variant, canonicalised as in the component's id.
-type PurlIdentity = (String, Option<String>, String, Vec<Option<String>>);
+/// a purl's subpath and [`VARIANT_QUALIFIERS`].
+type PurlVariant = (Option<String>, [Option<String>; 4]);
 
-/// the variant is left empty unless `by_variant`.
+/// a parseable purl's (type, namespace, name) and variant, canonicalised as in the component's id.
+type PurlIdentity = (String, Option<String>, String, Option<PurlVariant>);
+
 fn purl_identity(component: &Component, by_variant: bool) -> Option<PurlIdentity> {
     let purl = component.parsed_purl()?;
-    let mut variant = Vec::new();
-    if by_variant {
-        variant.push(purl.subpath().map(str::to_string));
-        variant.extend(
-            VARIANT_QUALIFIERS.map(|key| purl.qualifiers().get(key).map(|value| value.to_string())),
-        );
-    }
+    let qualifier = |key| purl.qualifiers().get(key).map(|value| value.to_string());
+    let subpath = || purl.subpath().map(str::to_string);
     Some((
         purl.ty().to_string(),
         purl.namespace().map(str::to_string),
         purl.name().to_string(),
-        variant,
+        by_variant.then(|| (subpath(), VARIANT_QUALIFIERS.map(qualifier))),
     ))
 }
 
@@ -509,7 +506,8 @@ fn keep_edges_between_components(
 ///
 /// compares two SBOMs and produces a [`Diff`] describing the changes.
 /// components are matched first by ID (purl), then by the purl's type,
-/// namespace and name, then by identity (name, ecosystem and purl namespace).
+/// namespace and name, the same variant of a package first, then by identity
+/// (name, ecosystem and purl namespace).
 pub struct Differ;
 
 /// what [`Differ::diff`] compares and reports.
@@ -615,33 +613,31 @@ impl Differ {
         }
 
         // 2. reconciliation by the purl's (type, namespace, name), whatever the name field says:
-        // within one variant of a package first, then across what is left of its variants.
-        let mut identity_pairs: Vec<(ComponentId, ComponentId)> = Vec::new();
-        for by_variant in [true, false] {
-            let purl_buckets = |sbom: &Sbom, matched: &HashSet<ComponentId>| {
-                let mut buckets: BTreeMap<PurlIdentity, Vec<ComponentId>> = BTreeMap::new();
-                for (id, comp) in &sbom.components {
-                    if matched.contains(id) {
-                        continue;
-                    }
-                    if let Some(key) = purl_identity(comp, by_variant) {
-                        buckets.entry(key).or_default().push(id.clone());
-                    }
+        // each variant of a package with itself first, then across variants.
+        let purl_buckets = |sbom: &Sbom, matched: &HashSet<ComponentId>, by_variant| {
+            let mut buckets: BTreeMap<PurlIdentity, Vec<ComponentId>> = BTreeMap::new();
+            for (id, comp) in &sbom.components {
+                if matched.contains(id) {
+                    continue;
                 }
-                buckets
-            };
-            let old_by_purl = purl_buckets(&old, &matched_old);
-            let mut pairs = Vec::new();
-            for (key, new_ids) in &purl_buckets(&new, &matched_new) {
-                if let Some(old_ids) = old_by_purl.get(key) {
-                    pairs.extend(Self::align_by_version(old_ids, new_ids, &old, &new));
+                if let Some(key) = purl_identity(comp, by_variant) {
+                    buckets.entry(key).or_default().push(id.clone());
                 }
             }
-            for (old_id, new_id) in &pairs {
+            buckets
+        };
+        let mut identity_pairs: Vec<(ComponentId, ComponentId)> = Vec::new();
+        for by_variant in [true, false] {
+            let old_by_purl = purl_buckets(&old, &matched_old, by_variant);
+            for (key, new_ids) in &purl_buckets(&new, &matched_new, by_variant) {
+                if let Some(old_ids) = old_by_purl.get(key) {
+                    identity_pairs.extend(Self::align_by_version(old_ids, new_ids, &old, &new));
+                }
+            }
+            for (old_id, new_id) in &identity_pairs {
                 matched_old.insert(old_id.clone());
                 matched_new.insert(new_id.clone());
             }
-            identity_pairs.extend(pairs);
         }
 
         // what is left matches by "identity" (name, ecosystem, purl namespace):
@@ -3508,8 +3504,11 @@ mod tests {
             (
                 "pkg:maven/net.java.dev.jna/jna",
                 &[
-                    ("5.13.0?type=jar", "5.14.0?type=jar"),
-                    ("", "5.14.0?type=aar"),
+                    (
+                        "5.13.0?repository_url=https://a.example&type=jar",
+                        "5.14.0?repository_url=https://b.example&type=jar",
+                    ),
+                    ("", "5.14.0?repository_url=https://b.example&type=aar"),
                 ],
             ),
             (
