@@ -1,5 +1,6 @@
 #![cfg(feature = "cli")]
 
+use serde_json::json;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -1127,6 +1128,65 @@ fn fail_on_version_downgrade_ignores_packages_in_other_namespaces_exits_0() {
         stdout.contains("Version: 18.2.79 -> 18.3.12"),
         "got: {stdout}"
     );
+}
+
+#[test]
+fn gates_compare_one_variant_of_a_package_with_itself() {
+    let dir = std::env::temp_dir().join("sbom-diff-cli-test-variants");
+    std::fs::create_dir_all(&dir).unwrap();
+    // each purl is the only dependency of its own app
+    let sbom = |file: &str, package: &str, specs: &[&str]| {
+        let (mut components, mut dependencies) = (Vec::new(), Vec::new());
+        for (i, spec) in specs.iter().enumerate() {
+            let (app, purl) = (format!("app{i}"), format!("{package}@{spec}"));
+            let version = spec.split(['?', '#']).next().unwrap();
+            components.push(json!({"type": "application", "bom-ref": app, "name": app}));
+            components.push(json!({"type": "library", "bom-ref": purl, "name": package,
+                "version": version, "purl": purl}));
+            dependencies.push(json!({"ref": app, "dependsOn": [purl]}));
+        }
+        let document = json!({"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+            "components": components, "dependencies": dependencies});
+        let path = dir.join(file);
+        std::fs::write(&path, document.to_string()).unwrap();
+        path
+    };
+
+    let glibc = (
+        "pkg:rpm/redhat/glibc",
+        &["2.34-100?arch=x86_64", "2.34-83?arch=i686"][..],
+        &["2.34-90?arch=x86_64", "2.34-125?arch=i686"][..],
+    );
+    let azure = (
+        "pkg:golang/github.com/Azure/azure-sdk-for-go",
+        &["v1.6.0#sdk/azcore", "v1.3.0#sdk/azidentity"][..],
+        &[
+            "v1.12.0#sdk/azcore",
+            "v1.6.0#sdk/azidentity",
+            "v0.9.0#sdk/armresourcegraph",
+        ][..],
+    );
+    for ((package, old, new), gate, code) in [
+        (glibc, "version-downgrade", 3),
+        (glibc, "deps", 0),
+        (azure, "version-downgrade", 0),
+    ] {
+        let out = sbom_diff()
+            .arg(sbom("old.json", package, old))
+            .arg(sbom("new.json", package, new))
+            .args(["--fail-on", gate])
+            .output()
+            .unwrap();
+
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{package} {gate}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

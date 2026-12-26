@@ -3478,6 +3478,111 @@ mod tests {
     }
 
     #[test]
+    fn a_bump_pairs_within_one_variant_before_across_variants() {
+        // the old and new side of each pair; an added or removed component has an empty one
+        for (package, expected) in [
+            (
+                "pkg:rpm/redhat/glibc",
+                &[
+                    (
+                        "2.34-100?arch=x86_64&upstream=glibc-2.34-100.src.rpm",
+                        "2.34-90?arch=x86_64&upstream=glibc-2.34-90.src.rpm",
+                    ),
+                    (
+                        "2.34-83?arch=i686&upstream=glibc-2.34-83.src.rpm",
+                        "2.34-125?arch=i686&upstream=glibc-2.34-125.src.rpm",
+                    ),
+                ][..],
+            ),
+            (
+                "pkg:maven/io.netty/netty-tcnative",
+                &[
+                    ("2.0.61", "2.0.62"),
+                    (
+                        "2.0.61?classifier=linux-x86_64",
+                        "2.0.62?classifier=linux-x86_64",
+                    ),
+                    ("", "2.0.62?classifier=linux-aarch_64"),
+                ],
+            ),
+            (
+                "pkg:maven/net.java.dev.jna/jna",
+                &[
+                    ("5.13.0?type=jar", "5.14.0?type=jar"),
+                    ("", "5.14.0?type=aar"),
+                ],
+            ),
+            (
+                "pkg:gem/nokogiri",
+                &[
+                    ("1.15.0?platform=java", "1.16.0?platform=java"),
+                    ("", "1.16.0?platform=arm64-darwin"),
+                ],
+            ),
+            (
+                "pkg:golang/github.com/Azure/azure-sdk-for-go",
+                &[
+                    ("v1.6.0#sdk/azcore", "v1.12.0#sdk/azcore"),
+                    ("v1.3.0#sdk/azidentity", "v1.6.0#sdk/azidentity"),
+                    ("", "v0.9.0#sdk/armresourcegraph"),
+                ],
+            ),
+            // versions without an order
+            (
+                "pkg:oci/app",
+                &[
+                    ("sha256:b?arch=amd64", "sha256:c?arch=amd64"),
+                    ("sha256:a?arch=arm64", "sha256:d?arch=arm64"),
+                ],
+            ),
+            // one x86_64 build more than in the new sbom
+            (
+                "pkg:rpm/redhat/kernel",
+                &[
+                    ("5.14.0-70?arch=x86_64", "5.14.0-427?arch=aarch64"),
+                    ("5.14.0-162?arch=x86_64", "5.14.0-503?arch=x86_64"),
+                    ("5.14.0-427?arch=i686", "5.14.0-428?arch=i686"),
+                ],
+            ),
+            // no variant in common
+            ("pkg:deb/debian/curl", &[("7.88.1", "7.88.2?arch=amd64")]),
+            (
+                "pkg:apk/alpine/musl",
+                &[("1.2.4?arch=x86_64", "1.2.4?arch=aarch64")],
+            ),
+            (
+                "pkg:golang/github.com/google/go-github",
+                &[("v53.2.0#v53", "v63.0.0#v63")],
+            ),
+        ] {
+            let side = |specs: Vec<&str>| {
+                let component = |spec: &&str| {
+                    let version = spec.split(['?', '#']).next().unwrap();
+                    component_with_purl(spec, version, &format!("{package}@{spec}"))
+                };
+                sbom_of(
+                    specs
+                        .iter()
+                        .filter(|spec| !spec.is_empty())
+                        .map(component)
+                        .collect(),
+                )
+            };
+            let (old, new) = expected.iter().copied().unzip();
+            let diff = Differ::diff(side(old), side(new), &DiffOptions::default());
+
+            let mut pairs: Vec<(&str, &str)> = Vec::new();
+            pairs.extend(diff.changed.iter().map(|c| (&*c.old.name, &*c.new.name)));
+            pairs.extend(diff.added.iter().map(|c| ("", &*c.name)));
+            pairs.extend(diff.removed.iter().map(|c| (&*c.name, "")));
+            pairs.sort();
+            let mut expected = expected.to_vec();
+            expected.sort();
+            assert_eq!(pairs, expected, "{package}");
+        }
+    }
+
+    #[test]
     fn a_canonically_equal_purl_is_not_a_change() {
         for (old, new) in [
             (
