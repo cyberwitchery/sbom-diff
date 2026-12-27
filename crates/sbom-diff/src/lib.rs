@@ -381,10 +381,10 @@ fn identity_keys_compatible(a: &IdentityKey, b: &IdentityKey) -> bool {
 }
 
 /// the qualifiers that, with the subpath, tell the variants of a package apart.
-const VARIANT_QUALIFIERS: [&str; 4] = ["arch", "classifier", "platform", "type"];
+const VARIANT_QUALIFIERS: [&str; 5] = ["arch", "classifier", "platform", "subdir", "type"];
 
 /// a purl's subpath and [`VARIANT_QUALIFIERS`].
-type PurlVariant = (Option<String>, [Option<String>; 4]);
+type PurlVariant = (Option<String>, [Option<String>; 5]);
 
 /// a parseable purl's (type, namespace, name) and variant, canonicalised as in the component's id.
 type PurlIdentity = (String, Option<String>, String, Option<PurlVariant>);
@@ -3481,12 +3481,12 @@ mod tests {
                 "pkg:rpm/redhat/glibc",
                 &[
                     (
-                        "2.34-100?arch=x86_64&upstream=glibc-2.34-100.src.rpm",
-                        "2.34-90?arch=x86_64&upstream=glibc-2.34-90.src.rpm",
+                        "2.34-100?arch=x86_64&distro=rhel-9.4&upstream=glibc-2.34-100.src.rpm",
+                        "2.34-90?arch=x86_64&distro=rhel-9.6&upstream=glibc-2.34-90.src.rpm",
                     ),
                     (
-                        "2.34-83?arch=i686&upstream=glibc-2.34-83.src.rpm",
-                        "2.34-125?arch=i686&upstream=glibc-2.34-125.src.rpm",
+                        "2.34-83?arch=i686&distro=rhel-9.4&upstream=glibc-2.34-83.src.rpm",
+                        "2.34-125?arch=i686&distro=rhel-9.6&upstream=glibc-2.34-125.src.rpm",
                     ),
                 ][..],
             ),
@@ -3519,6 +3519,14 @@ mod tests {
                 ],
             ),
             (
+                "pkg:conda/xorg-libx11",
+                &[
+                    ("1.8.13?subdir=linux-64", "1.8.14?subdir=linux-64"),
+                    ("1.8.13?subdir=linux-aarch64", "1.8.14?subdir=linux-aarch64"),
+                    ("", "1.8.9?subdir=win-64"),
+                ],
+            ),
+            (
                 "pkg:golang/github.com/Azure/azure-sdk-for-go",
                 &[
                     ("v1.6.0#sdk/azcore", "v1.12.0#sdk/azcore"),
@@ -3544,7 +3552,13 @@ mod tests {
                 ],
             ),
             // no variant in common
-            ("pkg:deb/debian/curl", &[("7.88.1", "7.88.2?arch=amd64")]),
+            (
+                "pkg:deb/debian/linux-image",
+                &[
+                    ("6.1.9-1", "6.1.10-1?arch=amd64"),
+                    ("6.1.55-1", "6.1.56-1?arch=amd64"),
+                ],
+            ),
             (
                 "pkg:apk/alpine/musl",
                 &[("1.2.4?arch=x86_64", "1.2.4?arch=aarch64")],
