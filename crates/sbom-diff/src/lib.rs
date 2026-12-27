@@ -380,25 +380,87 @@ fn identity_keys_compatible(a: &IdentityKey, b: &IdentityKey) -> bool {
     compatible(&a.0, &b.0) && compatible(&a.1, &b.1)
 }
 
+/// a parseable purl's (type, namespace, name), canonicalised as in the component's id.
+type PurlIdentity = (String, Option<String>, String);
+
 /// the qualifiers that, with the subpath, tell the variants of a package apart.
 const VARIANT_QUALIFIERS: [&str; 5] = ["arch", "classifier", "platform", "subdir", "type"];
 
 /// a purl's subpath and [`VARIANT_QUALIFIERS`].
 type PurlVariant = (Option<String>, [Option<String>; 5]);
 
-/// a parseable purl's (type, namespace, name) and variant, canonicalised as in the component's id.
-type PurlIdentity = (String, Option<String>, String, Option<PurlVariant>);
+/// what a component with a parseable purl pairs on.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PurlKey {
+    package: PurlIdentity,
+    /// the subpath of a go purl without its major version: every module of a
+    /// repository has versions of its own, so it is as good as another package.
+    go_module: Option<String>,
+    /// the major version that ends a go purl's subpath.
+    go_major: Option<String>,
+    /// `None` when the package has one variant per side, and nothing to tell apart.
+    variant: Option<PurlVariant>,
+}
 
-fn purl_identity(component: &Component, by_variant: bool) -> Option<PurlIdentity> {
-    let purl = component.parsed_purl()?;
-    let qualifier = |key| purl.qualifiers().get(key).map(|value| value.to_string());
-    let subpath = || purl.subpath().map(str::to_string);
-    Some((
-        purl.ty().to_string(),
-        purl.namespace().map(str::to_string),
-        purl.name().to_string(),
-        by_variant.then(|| (subpath(), VARIANT_QUALIFIERS.map(qualifier))),
-    ))
+impl PurlKey {
+    fn new(component: &Component) -> Option<Self> {
+        let purl = component.parsed_purl()?;
+        let qualifier = |key| purl.qualifiers().get(key).map(|value| value.to_string());
+        let mut subpath = purl.subpath().map(str::to_string);
+        let (mut go_module, mut go_major) = (None, None);
+        if purl.ty() == "golang" {
+            (go_module, go_major) = split_go_major(&subpath.take().unwrap_or_default());
+        }
+        Some(Self {
+            package: (
+                purl.ty().to_string(),
+                purl.namespace().map(str::to_string),
+                purl.name().to_string(),
+            ),
+            go_module,
+            go_major,
+            variant: Some((subpath, VARIANT_QUALIFIERS.map(qualifier))),
+        })
+    }
+
+    /// the key that every version and variant of the package shares.
+    fn any_variant(&self) -> Self {
+        Self {
+            go_major: None,
+            variant: None,
+            ..self.clone()
+        }
+    }
+}
+
+/// splits the major version (`v2` and up) off the end of a go module's path:
+/// `sdk/storage/v2` is (`sdk/storage`, `v2`).
+fn split_go_major(path: &str) -> (Option<String>, Option<String>) {
+    let non_empty = |part: &str| (!part.is_empty()).then(|| part.to_string());
+    let (parent, last) = path.rsplit_once('/').unwrap_or(("", path));
+    let is_major = last.strip_prefix('v').is_some_and(|digits| {
+        digits.bytes().all(|b| b.is_ascii_digit())
+            && !digits.starts_with('0')
+            && !matches!(digits, "" | "1")
+    });
+    if is_major {
+        (non_empty(parent), non_empty(last))
+    } else {
+        (non_empty(path), None)
+    }
+}
+
+/// the packages, by [`PurlKey::any_variant`], that one sbom lists in several variants.
+fn packages_in_several_variants(keys: &BTreeMap<ComponentId, PurlKey>) -> BTreeSet<PurlKey> {
+    let mut variants: BTreeMap<PurlKey, BTreeSet<&Option<PurlVariant>>> = BTreeMap::new();
+    for key in keys.values() {
+        variants
+            .entry(key.any_variant())
+            .or_default()
+            .insert(&key.variant);
+    }
+    variants.retain(|_, variants| variants.len() > 1);
+    variants.into_keys().collect()
 }
 
 /// whether two purls are equal once parsed; an unparseable purl compares as a string.
@@ -506,8 +568,8 @@ fn keep_edges_between_components(
 ///
 /// compares two SBOMs and produces a [`Diff`] describing the changes.
 /// components are matched first by ID (purl), then by the purl's type,
-/// namespace and name, the same variant of a package first, then by identity
-/// (name, ecosystem and purl namespace).
+/// namespace and name, within one variant of a package when it has several,
+/// then by identity (name, ecosystem and purl namespace).
 pub struct Differ;
 
 /// what [`Differ::diff`] compares and reports.
@@ -612,24 +674,47 @@ impl Differ {
             }
         }
 
-        // 2. reconciliation by the purl's (type, namespace, name), whatever the name field says:
-        // each variant of a package with itself first, then across variants.
-        let purl_buckets = |sbom: &Sbom, matched: &HashSet<ComponentId>, by_variant| {
-            let mut buckets: BTreeMap<PurlIdentity, Vec<ComponentId>> = BTreeMap::new();
-            for (id, comp) in &sbom.components {
-                if matched.contains(id) {
-                    continue;
-                }
-                if let Some(key) = purl_identity(comp, by_variant) {
-                    buckets.entry(key).or_default().push(id.clone());
-                }
-            }
-            buckets
+        // 2. reconciliation by the purl's (type, namespace, name), whatever the name field says.
+        // a package listed in several variants on either side pairs each with itself only, as
+        // an unrelated variant's version says nothing about this one's. a go module pairs
+        // within one major version first.
+        let purl_keys = |sbom: &Sbom| -> BTreeMap<ComponentId, PurlKey> {
+            let key = |(id, comp): (&ComponentId, _)| Some((id.clone(), PurlKey::new(comp)?));
+            sbom.components.iter().filter_map(key).collect()
         };
+        let (old_keys, new_keys) = (purl_keys(&old), purl_keys(&new));
+        let mut several_variants = packages_in_several_variants(&old_keys);
+        several_variants.extend(packages_in_several_variants(&new_keys));
+        let across_versions = |key: &PurlKey| {
+            let package = key.any_variant();
+            if several_variants.contains(&package) {
+                PurlKey {
+                    go_major: None,
+                    ..key.clone()
+                }
+            } else {
+                package
+            }
+        };
+        let purl_buckets =
+            |keys: &BTreeMap<ComponentId, PurlKey>, matched: &HashSet<ComponentId>, exact: bool| {
+                let mut buckets: BTreeMap<PurlKey, Vec<ComponentId>> = BTreeMap::new();
+                for (id, key) in keys {
+                    if !matched.contains(id) {
+                        let key = if exact {
+                            key.clone()
+                        } else {
+                            across_versions(key)
+                        };
+                        buckets.entry(key).or_default().push(id.clone());
+                    }
+                }
+                buckets
+            };
         let mut identity_pairs: Vec<(ComponentId, ComponentId)> = Vec::new();
-        for by_variant in [true, false] {
-            let old_by_purl = purl_buckets(&old, &matched_old, by_variant);
-            for (key, new_ids) in &purl_buckets(&new, &matched_new, by_variant) {
+        for exact in [true, false] {
+            let old_by_purl = purl_buckets(&old_keys, &matched_old, exact);
+            for (key, new_ids) in &purl_buckets(&new_keys, &matched_new, exact) {
                 if let Some(old_ids) = old_by_purl.get(key) {
                     identity_pairs.extend(Self::align_by_version(old_ids, new_ids, &old, &new));
                 }
@@ -639,6 +724,20 @@ impl Differ {
                 matched_new.insert(new_id.clone());
             }
         }
+
+        // a package left over on both sides was kept apart above, and its name must not
+        // pair it after all.
+        let left_over = |keys: &BTreeMap<ComponentId, PurlKey>, matched: &HashSet<ComponentId>| {
+            keys.iter()
+                .filter(|(id, _)| !matched.contains(*id))
+                .map(|(_, key)| key.package.clone())
+                .collect::<BTreeSet<PurlIdentity>>()
+        };
+        let kept_apart = &left_over(&old_keys, &matched_old) & &left_over(&new_keys, &matched_new);
+        let is_kept_apart = |keys: &BTreeMap<ComponentId, PurlKey>, id: &ComponentId| {
+            keys.get(id)
+                .is_some_and(|key| kept_apart.contains(&key.package))
+        };
 
         // what is left matches by "identity" (name, ecosystem, purl namespace):
         // a purl renamed under one name, or a component without a purl.
@@ -650,7 +749,7 @@ impl Differ {
         let mut old_identity_map: BTreeMap<String, BTreeMap<IdentityKey, Vec<ComponentId>>> =
             BTreeMap::new();
         for (id, comp) in &old.components {
-            if !matched_old.contains(id) {
+            if !matched_old.contains(id) && !is_kept_apart(&old_keys, id) {
                 old_identity_map
                     .entry(comp.name.clone())
                     .or_default()
@@ -662,7 +761,7 @@ impl Differ {
         let mut new_identity_map: BTreeMap<String, BTreeMap<IdentityKey, Vec<ComponentId>>> =
             BTreeMap::new();
         for (id, comp) in &new.components {
-            if !matched_new.contains(id) {
+            if !matched_new.contains(id) && !is_kept_apart(&new_keys, id) {
                 new_identity_map
                     .entry(comp.name.clone())
                     .or_default()
@@ -3474,7 +3573,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bump_pairs_within_one_variant_before_across_variants() {
+    fn a_bump_pairs_across_variants_only_when_the_package_has_one_per_side() {
         // the old and new side of each pair; an added or removed component has an empty one
         for (package, expected) in [
             (
@@ -3546,12 +3645,68 @@ mod tests {
             (
                 "pkg:rpm/redhat/kernel",
                 &[
-                    ("5.14.0-70?arch=x86_64", "5.14.0-427?arch=aarch64"),
+                    ("5.14.0-70?arch=x86_64", ""),
+                    ("", "5.14.0-427?arch=aarch64"),
                     ("5.14.0-162?arch=x86_64", "5.14.0-503?arch=x86_64"),
                     ("5.14.0-427?arch=i686", "5.14.0-428?arch=i686"),
                 ],
             ),
-            // no variant in common
+            // unrelated variants left over, beside one that was bumped or is unchanged
+            (
+                "pkg:golang/github.com/Azure/azure-sdk-for-go",
+                &[
+                    ("v1.0.0#sdk/a", "v2.5.0#sdk/a"),
+                    ("v2.0.0#sdk/b", ""),
+                    ("", "v1.5.0#sdk/c"),
+                ],
+            ),
+            (
+                "pkg:golang/github.com/Azure/azure-sdk-for-go",
+                &[
+                    ("v2.5.0#sdk/a", "v2.5.0#sdk/a"),
+                    ("v2.0.0#sdk/b", ""),
+                    ("", "v1.5.0#sdk/c"),
+                ],
+            ),
+            (
+                "pkg:rpm/redhat/glibc",
+                &[
+                    ("1.0?arch=x86_64", "2.5?arch=x86_64"),
+                    ("2.0?arch=i686", ""),
+                    ("", "1.5?arch=aarch64"),
+                ],
+            ),
+            (
+                "pkg:rpm/redhat/glibc",
+                &[
+                    ("2.5?arch=x86_64", "2.5?arch=x86_64"),
+                    ("2.0?arch=i686", ""),
+                    ("", "1.5?arch=aarch64"),
+                ],
+            ),
+            // several variants on one side only
+            (
+                "pkg:rpm/redhat/glibc",
+                &[
+                    ("2.0?arch=i686", ""),
+                    ("", "1.5?arch=aarch64"),
+                    ("", "1.5?arch=x86_64"),
+                ],
+            ),
+            (
+                "pkg:rpm/redhat/glibc",
+                &[
+                    ("2.0?arch=i686", ""),
+                    ("2.0?arch=x86_64", ""),
+                    ("", "1.5?arch=aarch64"),
+                ],
+            ),
+            // two modules of one repository, each the only one on its side
+            (
+                "pkg:golang/github.com/Azure/azure-sdk-for-go",
+                &[("v2.0.0#sdk/b", ""), ("", "v1.5.0#sdk/c")],
+            ),
+            // one variant per side, and not the same
             (
                 "pkg:deb/debian/linux-image",
                 &[
@@ -3567,39 +3722,95 @@ mod tests {
                 "pkg:golang/github.com/google/go-github",
                 &[("v53.2.0#v53", "v63.0.0#v63")],
             ),
-            // known limit: a removed module pairs with an unrelated added one
+            (
+                "pkg:maven/net.java.dev.jna/jna",
+                &[("5.13.0", "5.14.0?type=jar")],
+            ),
+            (
+                "pkg:maven/net.java.dev.jna/jna",
+                &[("5.13.0?type=jar", "5.14.0")],
+            ),
+            // a go major version is part of the version, beside other modules or not
+            (
+                "pkg:golang/github.com/google/go-github",
+                &[
+                    ("v53.2.0#v53", "v63.0.0#v63"),
+                    ("v1.0.0#scrape", "v1.1.0#scrape"),
+                ],
+            ),
+            (
+                "pkg:golang/github.com/google/go-github",
+                &[
+                    ("v53.2.0#v53", "v63.0.0#v63"),
+                    ("v1.0.0#scrape", "v1.0.0#scrape"),
+                ],
+            ),
             (
                 "pkg:golang/github.com/Azure/azure-sdk-for-go",
                 &[
-                    ("v1.0.0#sdk/a", "v2.5.0#sdk/a"),
-                    ("v2.0.0#sdk/b", "v1.5.0#sdk/c"),
+                    ("v1.9.0#sdk/storage", "v2.0.0#sdk/storage/v2"),
+                    ("v2.1.0#sdk/network/v2", "v3.0.0#sdk/network/v3"),
                 ],
             ),
+            // one major version pairs with itself before another
+            (
+                "pkg:golang/github.com/google/go-github",
+                &[("v1.0.0", "v3.0.0#v3"), ("v2.5.0#v2", "v2.4.0#v2")],
+            ),
         ] {
-            let side = |specs: Vec<&str>| {
+            // one name for all, so that the match on it could undo what the purls kept apart
+            let side = |specs: &[&str]| {
                 let component = |spec: &&str| {
                     let version = spec.split(['?', '#']).next().unwrap();
-                    component_with_purl(spec, version, &format!("{package}@{spec}"))
+                    component_with_purl(package, version, &format!("{package}@{spec}"))
                 };
-                sbom_of(
-                    specs
-                        .iter()
-                        .filter(|spec| !spec.is_empty())
-                        .map(component)
-                        .collect(),
-                )
+                let specs = specs.iter().filter(|spec| !spec.is_empty());
+                sbom_of(specs.map(component).collect())
             };
-            let (old, new) = expected.iter().copied().unzip();
-            let diff = Differ::diff(side(old), side(new), &DiffOptions::default());
+            let spec = |c: &Component| c.purl.as_deref().unwrap()[package.len() + 1..].to_string();
+            let pairs = |old: &[&str], new: &[&str]| {
+                let diff = Differ::diff(side(old), side(new), &DiffOptions::default());
+                let mut pairs: Vec<(String, String)> = Vec::new();
+                pairs.extend(diff.changed.iter().map(|c| (spec(&c.old), spec(&c.new))));
+                pairs.extend(diff.added.iter().map(|c| (String::new(), spec(c))));
+                pairs.extend(diff.removed.iter().map(|c| (spec(c), String::new())));
+                pairs.sort();
+                pairs
+            };
 
-            let mut pairs: Vec<(&str, &str)> = Vec::new();
-            pairs.extend(diff.changed.iter().map(|c| (&*c.old.name, &*c.new.name)));
-            pairs.extend(diff.added.iter().map(|c| ("", &*c.name)));
-            pairs.extend(diff.removed.iter().map(|c| (&*c.name, "")));
-            pairs.sort();
-            let mut expected = expected.to_vec();
-            expected.sort();
-            assert_eq!(pairs, expected, "{package}");
+            let (mut old, mut new): (Vec<&str>, Vec<&str>) = expected.iter().copied().unzip();
+            let forward = pairs(&old, &new);
+            old.reverse();
+            new.reverse();
+            assert_eq!(pairs(&old, &new), forward, "{package} in reverse");
+
+            // an unchanged component is not in the diff
+            let expected: Vec<(&str, &str)> = expected
+                .iter()
+                .copied()
+                .filter(|(old, new)| old != new)
+                .collect();
+            assert_eq!(forward, expect_pairs(&expected), "{package}");
+        }
+    }
+
+    #[test]
+    fn a_go_major_version_ends_the_module_path() {
+        for (path, module, major) in [
+            ("", None, None),
+            ("v2", None, Some("v2")),
+            ("sdk/storage/v12", Some("sdk/storage"), Some("v12")),
+            ("sdk/storage", Some("sdk/storage"), None),
+            ("sdk/v2/storage", Some("sdk/v2/storage"), None),
+            // no major versions
+            ("v", Some("v"), None),
+            ("v0", Some("v0"), None),
+            ("v1", Some("v1"), None),
+            ("v02", Some("v02"), None),
+            ("v2beta1", Some("v2beta1"), None),
+        ] {
+            let expected = (module.map(str::to_string), major.map(str::to_string));
+            assert_eq!(split_go_major(path), expected, "{path}");
         }
     }
 

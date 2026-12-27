@@ -1166,17 +1166,43 @@ fn gates_compare_one_variant_of_a_package_with_itself() {
             "v0.9.0#sdk/armresourcegraph",
         ][..],
     );
-    // known limit: the removed sdk/b pairs with the added sdk/c, a downgrade that didn't happen
     let azure_leftovers = (
         "pkg:golang/github.com/Azure/azure-sdk-for-go",
         &["v1.0.0#sdk/a", "v2.0.0#sdk/b"][..],
         &["v2.5.0#sdk/a", "v1.5.0#sdk/c"][..],
     );
+    let azure_unchanged = (
+        "pkg:golang/github.com/Azure/azure-sdk-for-go",
+        &["v2.5.0#sdk/a", "v2.0.0#sdk/b"][..],
+        &["v2.5.0#sdk/a", "v1.5.0#sdk/c"][..],
+    );
+    let glibc_leftovers = (
+        "pkg:rpm/redhat/glibc",
+        &["1.0?arch=x86_64", "2.0?arch=i686"][..],
+        &["2.5?arch=x86_64", "1.5?arch=aarch64"][..],
+    );
+    let conda = (
+        "pkg:conda/openssl",
+        &["3.0.9?subdir=linux-64", "3.0.2?subdir=osx-arm64"][..],
+        &["3.0.5?subdir=linux-64", "3.0.12?subdir=osx-arm64"][..],
+    );
+    let go_major = (
+        "pkg:golang/github.com/google/go-github",
+        &["v53.2.0#v53", "v1.0.0#scrape"][..],
+        &["v63.0.0#v63", "v1.0.0#scrape"][..],
+    );
     for ((package, old, new), gate, code) in [
         (glibc, "version-downgrade", 3),
         (glibc, "deps", 0),
+        (conda, "version-downgrade", 3),
         (azure, "version-downgrade", 0),
-        (azure_leftovers, "version-downgrade", 3),
+        (azure_leftovers, "version-downgrade", 0),
+        (azure_leftovers, "added-components", 3),
+        (azure_leftovers, "removed-components", 3),
+        (azure_unchanged, "version-downgrade", 0),
+        (glibc_leftovers, "version-downgrade", 0),
+        (go_major, "added-components", 0),
+        (go_major, "version-downgrade", 0),
     ] {
         let out = sbom_diff()
             .arg(sbom("old.json", package, old))
