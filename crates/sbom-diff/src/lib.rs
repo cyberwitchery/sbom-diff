@@ -431,6 +431,12 @@ impl PurlKey {
             ..self.clone()
         }
     }
+
+    /// whether the purl has neither a subpath nor a variant qualifier, which leaves the
+    /// variant unknown.
+    fn is_unqualified(&self) -> bool {
+        self.variant == Some(PurlVariant::default())
+    }
 }
 
 /// splits the major version (`v2` and up) off the end of a go module's path:
@@ -461,6 +467,21 @@ fn packages_in_several_variants(keys: &BTreeMap<ComponentId, PurlKey>) -> BTreeS
     }
     variants.retain(|_, variants| variants.len() > 1);
     variants.into_keys().collect()
+}
+
+/// groups the components that are not in `matched` by a key made from their own.
+fn purl_buckets(
+    keys: &BTreeMap<ComponentId, PurlKey>,
+    matched: &HashSet<ComponentId>,
+    bucket: impl Fn(&PurlKey) -> PurlKey,
+) -> BTreeMap<PurlKey, Vec<ComponentId>> {
+    let mut buckets: BTreeMap<PurlKey, Vec<ComponentId>> = BTreeMap::new();
+    for (id, key) in keys {
+        if !matched.contains(id) {
+            buckets.entry(bucket(key)).or_default().push(id.clone());
+        }
+    }
+    buckets
 }
 
 /// whether two purls are equal once parsed; an unparseable purl compares as a string.
@@ -568,7 +589,8 @@ fn keep_edges_between_components(
 ///
 /// compares two SBOMs and produces a [`Diff`] describing the changes.
 /// components are matched first by ID (purl), then by the purl's type,
-/// namespace and name, within one variant of a package when it has several,
+/// namespace and name, within one variant of a package when it has several
+/// and names them,
 /// then by identity (name, ecosystem and purl namespace).
 pub struct Differ;
 
@@ -676,8 +698,9 @@ impl Differ {
 
         // 2. reconciliation by the purl's (type, namespace, name), whatever the name field says.
         // a package listed in several variants on either side pairs each with itself only, as
-        // an unrelated variant's version says nothing about this one's. a go module pairs
-        // within one major version first.
+        // an unrelated variant's version says nothing about this one's; one without a variant
+        // pairs with any when the other side has none like it. a go module pairs within one
+        // major version first.
         let purl_keys = |sbom: &Sbom| -> BTreeMap<ComponentId, PurlKey> {
             let key = |(id, comp): (&ComponentId, _)| Some((id.clone(), PurlKey::new(comp)?));
             sbom.components.iter().filter_map(key).collect()
@@ -696,25 +719,17 @@ impl Differ {
                 package
             }
         };
-        let purl_buckets =
-            |keys: &BTreeMap<ComponentId, PurlKey>, matched: &HashSet<ComponentId>, exact: bool| {
-                let mut buckets: BTreeMap<PurlKey, Vec<ComponentId>> = BTreeMap::new();
-                for (id, key) in keys {
-                    if !matched.contains(id) {
-                        let key = if exact {
-                            key.clone()
-                        } else {
-                            across_versions(key)
-                        };
-                        buckets.entry(key).or_default().push(id.clone());
-                    }
-                }
-                buckets
-            };
         let mut identity_pairs: Vec<(ComponentId, ComponentId)> = Vec::new();
         for exact in [true, false] {
-            let old_by_purl = purl_buckets(&old_keys, &matched_old, exact);
-            for (key, new_ids) in &purl_buckets(&new_keys, &matched_new, exact) {
+            let bucket = |key: &PurlKey| {
+                if exact {
+                    key.clone()
+                } else {
+                    across_versions(key)
+                }
+            };
+            let old_by_purl = purl_buckets(&old_keys, &matched_old, bucket);
+            for (key, new_ids) in &purl_buckets(&new_keys, &matched_new, bucket) {
                 if let Some(old_ids) = old_by_purl.get(key) {
                     identity_pairs.extend(Self::align_by_version(old_ids, new_ids, &old, &new));
                 }
@@ -724,6 +739,15 @@ impl Differ {
                 matched_new.insert(new_id.clone());
             }
         }
+        let pairs = Self::pair_unqualified(
+            (&old, &old_keys, &matched_old),
+            (&new, &new_keys, &matched_new),
+        );
+        for (old_id, new_id) in &pairs {
+            matched_old.insert(old_id.clone());
+            matched_new.insert(new_id.clone());
+        }
+        identity_pairs.extend(pairs);
 
         // a package left over on both sides was kept apart above, and its name must not
         // pair it after all.
@@ -995,6 +1019,75 @@ impl Differ {
             keep_edges_between_components(&mut scope, &dependencies);
         }
         (diff, scope)
+    }
+
+    /// pairs what is left of a package between a side that lists it without a variant and
+    /// one that always names the variant: the unnamed one may be any of those.
+    ///
+    /// a pair is a downgrade only when the unnamed component is one against every version
+    /// of the package on the other side; otherwise it may have been the variant that wasn't.
+    fn pair_unqualified(
+        (old, old_keys, matched_old): (
+            &Sbom,
+            &BTreeMap<ComponentId, PurlKey>,
+            &HashSet<ComponentId>,
+        ),
+        (new, new_keys, matched_new): (
+            &Sbom,
+            &BTreeMap<ComponentId, PurlKey>,
+            &HashSet<ComponentId>,
+        ),
+    ) -> Vec<(ComponentId, ComponentId)> {
+        let is_downgrade = |old_id: &ComponentId, new_id: &ComponentId| {
+            let (Some(old), Some(new)) = (old.components.get(old_id), new.components.get(new_id))
+            else {
+                return false;
+            };
+            let (Some(old_version), Some(new_version)) = (&old.version, &new.version) else {
+                return false;
+            };
+            is_version_downgrade_for_ecosystem(pair_ecosystem(old, new), old_version, new_version)
+        };
+        let without_variant = |keys: &BTreeMap<ComponentId, PurlKey>| -> BTreeSet<PurlKey> {
+            let unqualified = keys.values().filter(|key| key.is_unqualified());
+            unqualified.map(PurlKey::any_variant).collect()
+        };
+        let (old_without, new_without) = (without_variant(old_keys), without_variant(new_keys));
+        let listed_old = purl_buckets(old_keys, &HashSet::new(), PurlKey::any_variant);
+        let listed_new = purl_buckets(new_keys, &HashSet::new(), PurlKey::any_variant);
+        let mut left_old = purl_buckets(old_keys, matched_old, PurlKey::any_variant);
+        let left_new = purl_buckets(new_keys, matched_new, PurlKey::any_variant);
+
+        let mut pairs = Vec::new();
+        for (package, mut new_ids) in left_new {
+            let old_is_unnamed = old_without.contains(&package);
+            if old_is_unnamed == new_without.contains(&package) {
+                continue;
+            }
+            let (Some(mut old_ids), Some(all_old), Some(all_new)) = (
+                left_old.remove(&package),
+                listed_old.get(&package),
+                listed_new.get(&package),
+            ) else {
+                continue;
+            };
+            if old_is_unnamed {
+                old_ids.retain(|id| old_keys.get(id).is_some_and(PurlKey::is_unqualified));
+            } else {
+                new_ids.retain(|id| new_keys.get(id).is_some_and(PurlKey::is_unqualified));
+            }
+            let mut aligned = Self::align_by_version(&old_ids, &new_ids, old, new);
+            aligned.retain(|(old_id, new_id)| {
+                !is_downgrade(old_id, new_id)
+                    || if old_is_unnamed {
+                        all_new.iter().all(|id| is_downgrade(old_id, id))
+                    } else {
+                        all_old.iter().all(|id| is_downgrade(id, new_id))
+                    }
+            });
+            pairs.append(&mut aligned);
+        }
+        pairs
     }
 
     /// pairs same-identity candidates by aligning them in version order, so that
@@ -3700,6 +3793,75 @@ mod tests {
                     ("2.0?arch=x86_64", ""),
                     ("", "1.5?arch=aarch64"),
                 ],
+            ),
+            // a component without a variant pairs with any when the other side has none
+            // without one, as a downgrade only from or to every version there
+            (
+                "pkg:rpm/redhat/y",
+                &[("2.0", "1.0?arch=x86_64"), ("", "1.0?arch=i686")],
+            ),
+            (
+                "pkg:rpm/redhat/y",
+                &[("2.0?arch=i686", "1.0"), ("2.0?arch=x86_64", "")],
+            ),
+            (
+                "pkg:rpm/redhat/y",
+                &[("2.0", "2.5?arch=x86_64"), ("", "1.5?arch=i686")],
+            ),
+            (
+                "pkg:rpm/redhat/y",
+                &[("1.5?arch=i686", "2.0"), ("2.5?arch=x86_64", "")],
+            ),
+            (
+                "pkg:rpm/redhat/y",
+                &[
+                    ("2.0", ""),
+                    ("2.4?arch=x86_64", "2.5?arch=x86_64"),
+                    ("", "1.5?arch=i686"),
+                ],
+            ),
+            (
+                "pkg:rpm/redhat/y",
+                &[
+                    ("1.9?arch=x86_64", "2.1?arch=x86_64"),
+                    ("2.5?arch=i686", ""),
+                    ("", "2.0"),
+                ],
+            ),
+            // a named variant beside it stays apart
+            (
+                "pkg:rpm/redhat/y",
+                &[
+                    ("2.0", "2.5?arch=i686"),
+                    ("2.4?arch=x86_64", ""),
+                    ("", "2.6?arch=aarch64"),
+                ],
+            ),
+            // the main artifact on both sides pairs with itself
+            (
+                "pkg:maven/io.netty/netty-tcnative",
+                &[
+                    ("2.0.61", "2.0.62"),
+                    ("2.0.61?classifier=linux-x86_64", ""),
+                    ("", "2.0.60?classifier=linux-aarch_64"),
+                ],
+            ),
+            (
+                "pkg:maven/io.netty/netty-tcnative",
+                &[
+                    ("2.0.61", "2.0.62"),
+                    ("2.0.59", ""),
+                    ("", "2.0.63?classifier=linux-aarch_64"),
+                ],
+            ),
+            // the root module of a repository is a module of its own
+            (
+                "pkg:golang/github.com/Azure/azure-sdk-for-go",
+                &[("v2.0.0", ""), ("", "v1.5.0#sdk/b"), ("", "v1.5.0#sdk/c")],
+            ),
+            (
+                "pkg:golang/github.com/Azure/azure-sdk-for-go",
+                &[("v2.0.0#sdk/b", ""), ("v2.0.0#sdk/c", ""), ("", "v1.5.0")],
             ),
             // two modules of one repository, each the only one on its side
             (

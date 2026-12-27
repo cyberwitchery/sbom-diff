@@ -1186,6 +1186,36 @@ fn gates_compare_one_variant_of_a_package_with_itself() {
         &["3.0.9?subdir=linux-64", "3.0.2?subdir=osx-arm64"][..],
         &["3.0.5?subdir=linux-64", "3.0.12?subdir=osx-arm64"][..],
     );
+    let arch_appears = (
+        "pkg:rpm/redhat/y",
+        &["2.0"][..],
+        &["1.0?arch=x86_64", "1.0?arch=i686"][..],
+    );
+    let arch_disappears = (
+        "pkg:rpm/redhat/y",
+        &["2.0?arch=x86_64", "2.0?arch=i686"][..],
+        &["1.0"][..],
+    );
+    let arch_appears_ambiguous = (
+        "pkg:rpm/redhat/y",
+        &["2.0"][..],
+        &["2.5?arch=x86_64", "1.5?arch=i686"][..],
+    );
+    let arch_disappears_ambiguous = (
+        "pkg:rpm/redhat/y",
+        &["2.5?arch=x86_64", "1.5?arch=i686"][..],
+        &["2.0"][..],
+    );
+    let maven_classifiers = (
+        "pkg:maven/io.netty/netty-tcnative",
+        &["2.0.61", "2.0.61?classifier=linux-x86_64"][..],
+        &["2.0.62", "2.0.60?classifier=linux-aarch_64"][..],
+    );
+    let go_root = (
+        "pkg:golang/github.com/Azure/azure-sdk-for-go",
+        &["v2.0.0"][..],
+        &["v1.5.0#sdk/b", "v1.5.0#sdk/c"][..],
+    );
     let go_major = (
         "pkg:golang/github.com/google/go-github",
         &["v53.2.0#v53", "v1.0.0#scrape"][..],
@@ -1201,6 +1231,13 @@ fn gates_compare_one_variant_of_a_package_with_itself() {
         (azure_leftovers, "removed-components", 3),
         (azure_unchanged, "version-downgrade", 0),
         (glibc_leftovers, "version-downgrade", 0),
+        (arch_appears, "version-downgrade", 3),
+        (arch_disappears, "version-downgrade", 3),
+        (arch_appears_ambiguous, "version-downgrade", 0),
+        (arch_disappears_ambiguous, "version-downgrade", 0),
+        (maven_classifiers, "version-downgrade", 0),
+        (maven_classifiers, "added-components", 3),
+        (go_root, "version-downgrade", 0),
         (go_major, "added-components", 0),
         (go_major, "version-downgrade", 0),
     ] {
