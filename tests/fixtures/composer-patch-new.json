@@ -1,0 +1,14 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.4",
+  "version": 1,
+  "components": [
+    {
+      "type": "library",
+      "group": "magento",
+      "name": "framework",
+      "version": "103.0.6-p3",
+      "purl": "pkg:composer/magento/framework@103.0.6-p3"
+    }
+  ]
+}
