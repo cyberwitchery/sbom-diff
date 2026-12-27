@@ -1166,10 +1166,17 @@ fn gates_compare_one_variant_of_a_package_with_itself() {
             "v0.9.0#sdk/armresourcegraph",
         ][..],
     );
+    // known limit: the removed sdk/b pairs with the added sdk/c, a downgrade that didn't happen
+    let azure_leftovers = (
+        "pkg:golang/github.com/Azure/azure-sdk-for-go",
+        &["v1.0.0#sdk/a", "v2.0.0#sdk/b"][..],
+        &["v2.5.0#sdk/a", "v1.5.0#sdk/c"][..],
+    );
     for ((package, old, new), gate, code) in [
         (glibc, "version-downgrade", 3),
         (glibc, "deps", 0),
         (azure, "version-downgrade", 0),
+        (azure_leftovers, "version-downgrade", 3),
     ] {
         let out = sbom_diff()
             .arg(sbom("old.json", package, old))

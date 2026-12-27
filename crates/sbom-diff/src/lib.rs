@@ -3567,6 +3567,14 @@ mod tests {
                 "pkg:golang/github.com/google/go-github",
                 &[("v53.2.0#v53", "v63.0.0#v63")],
             ),
+            // known limit: a removed module pairs with an unrelated added one
+            (
+                "pkg:golang/github.com/Azure/azure-sdk-for-go",
+                &[
+                    ("v1.0.0#sdk/a", "v2.5.0#sdk/a"),
+                    ("v2.0.0#sdk/b", "v1.5.0#sdk/c"),
+                ],
+            ),
         ] {
             let side = |specs: Vec<&str>| {
                 let component = |spec: &&str| {
