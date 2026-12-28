@@ -13,6 +13,7 @@
 - fix a valid CycloneDX 1.3 or 1.4 XML document printing a warning that it failed to parse as a later version
 - fix a CycloneDX 1.5 JSON document with an `evidence.callstack` that has no `frames` failing to load
 - fix a package listed for several architectures, maven classifiers, gem or conda platforms, or purl subpaths having its versions compared across them: `--fail-on version-downgrade` passed when glibc for x86_64 went from 2.34-100 to 2.34-90 beside a newer i686 build, and failed on go modules of one repository that only went up. a variant that was dropped and another that came in are now a removed and an added component, which `--fail-on added-components` and `removed-components` count
+- fix `--fail-on version-downgrade` passing when a binary is rebuilt with an older go and its standard library is listed as `go1.22.5`, as syft and cyclonedx-gomod write it. these versions had no order, and are now ordered as go orders them
 - removed from `sbom-model-cyclonedx`: `Error::XmlRewrite`
 
 ## [0.13.0] - 2026-12-24

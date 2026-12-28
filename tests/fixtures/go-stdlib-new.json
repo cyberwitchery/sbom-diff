@@ -1,0 +1,14 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.7",
+  "version": 1,
+  "components": [
+    {
+      "bom-ref": "pkg:golang/stdlib@1.22.5?package-id=88e889d092ab9df9",
+      "type": "library",
+      "name": "stdlib",
+      "version": "go1.22.5",
+      "purl": "pkg:golang/stdlib@1.22.5"
+    }
+  ]
+}

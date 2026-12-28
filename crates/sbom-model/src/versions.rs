@@ -224,6 +224,11 @@ impl Version {
     /// [`Opaque`](Version::Opaque) rather than being retried as semver, except
     /// for `composer`, where [`parse_lenient`](Self::parse_lenient) reads it.
     ///
+    /// a `golang` version that names a go toolchain, as syft writes `go1.22.5`
+    /// for the standard library, is read without the suffix of a custom build
+    /// and ordered as go orders it. any other, such as a module's `v1.2.3`, is
+    /// exactly [`parse_lenient`](Self::parse_lenient).
+    ///
     /// # Examples
     ///
     /// ```
@@ -296,6 +301,7 @@ impl Version {
                 .or_else(|| parse_apk(strip_v_prefix(s)))
                 .unwrap_or_else(|| Version::Opaque(s.to_string())),
             Scheme::Composer => parse_composer(s).unwrap_or_else(|| Version::parse_lenient(s)),
+            Scheme::Golang => parse_go_toolchain(s).unwrap_or_else(|| Version::parse_lenient(s)),
         }
     }
 
@@ -435,6 +441,7 @@ enum Scheme {
     Pypi,
     Apk,
     Composer,
+    Golang,
 }
 
 impl Scheme {
@@ -447,6 +454,7 @@ impl Scheme {
             Some(e) if e.eq_ignore_ascii_case("pypi") => Scheme::Pypi,
             Some(e) if e.eq_ignore_ascii_case("apk") => Scheme::Apk,
             Some(e) if e.eq_ignore_ascii_case("composer") => Scheme::Composer,
+            Some(e) if e.eq_ignore_ascii_case("golang") => Scheme::Golang,
             _ => Scheme::Infer,
         }
     }
@@ -1703,6 +1711,21 @@ fn composer_parts(s: &str) -> Vec<ComposerPart<'_>> {
     parts
 }
 
+/// reads the name of a go toolchain, such as `go1.22.5` or `go1.22.5-custom`.
+/// a module version is declined.
+fn parse_go_toolchain(s: &str) -> Option<Version> {
+    let version = s.strip_prefix("go")?.split(['-', ' ']).next()?;
+    if !version.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let minor = version.split_once('.').map(|(_, minor)| minor.parse());
+    Some(match minor {
+        // since 1.21 only a development build has no patch, and go puts it below `rc1`
+        Some(Ok(21u64..)) => Version::parse_lenient(&format!("{version}.dev0")),
+        _ => Version::parse_lenient(version),
+    })
+}
+
 /// convenience function: returns `true` if `new_ver` is a downgrade from
 /// `old_ver` under `ecosystem`'s version rules.
 ///
@@ -2291,6 +2314,7 @@ mod tests {
             ("deadbeef", "deadbeef"),
             ("2:1.0-3", "1.0.0"),
             ("5.1-3", "5.1.0.0"),
+            ("go1.22.5", "go1.21.0"),
         ] {
             assert_eq!(compare_versions(a, b), None, "{a} vs {b}");
             assert_eq!(compare_versions(b, a), None, "{b} vs {a}");
@@ -2632,6 +2656,7 @@ mod tests {
         "1.0.0",
         "1.2.3",
         "v1.2.3",
+        "v1.2.3-rc.1",
         "2024.01.15",
         "1.2.3.4",
         "1.0.0-alpha.1",
@@ -2653,6 +2678,8 @@ mod tests {
         "1.0~rc1",
         "2:1.0-3",
         "4.4.2-2.el7_9",
+        "devel go1.24-1a2b3c4",
+        "gov1.2.3",
         "deadbeef",
         "",
     ];
@@ -2734,6 +2761,7 @@ mod tests {
             ("PyPI", "pypi", "1.0.2a"),
             ("APK", "apk", "1.0-r1"),
             ("Composer", "composer", "1.0.0-p1"),
+            ("Golang", "golang", "go1.22.5"),
         ] {
             assert_eq!(
                 Version::parse_for_ecosystem(Some(upper), s),
@@ -4323,6 +4351,35 @@ mod tests {
             assert_eq!(version, Version::parse_lenient(s), "{s}");
             let release = Version::parse_for_ecosystem(Some("composer"), "1.0.0");
             assert_eq!(version.partial_cmp_lenient(&release), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn golang_orders_toolchains_as_go_does() {
+        use Ordering::{Equal, Less};
+
+        for (a, b, expected) in [
+            ("go1.9.7", "go1.10", Less),
+            ("go1.21.0", "go1.22.5", Less),
+            ("go1.18beta2", "go1.18rc1", Less),
+            ("go1.20rc3", "go1.20", Less),
+            ("go1.20", "go1.20.0", Equal),
+            ("go1.21rc4", "go1.21.0", Less),
+            // without a patch since 1.21, as a development build is named
+            ("go1.21", "go1.21rc2", Less),
+            ("go1.27.5", "go1.28-devel_9d1f2f0 Mon Dec 7", Less),
+            ("go1.28-devel_9d1f2f0 Mon Dec 7", "go1.28rc1", Less),
+            // custom builds
+            ("go1.27.5-X:nogreenteagc", "go1.27.5", Equal),
+            ("go1.22.5 X:boringcrypto", "go1.22.5", Equal),
+            ("go1.26.4", "go1.26.5 (Red Hat 1.26.5-1.el10_2)", Less),
+            // as trivy writes them
+            ("go1.22.5", "v1.22.5", Equal),
+            ("go1.22rc1", "v1.22rc1", Equal),
+        ] {
+            let order = |a, b| compare_versions_for_ecosystem(Some("golang"), a, b);
+            assert_eq!(order(a, b), Some(expected), "{a} vs {b}");
+            assert_eq!(order(b, a), Some(expected.reverse()), "{b} vs {a}");
         }
     }
 
