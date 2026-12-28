@@ -1062,6 +1062,24 @@ fn fail_on_version_downgrade_pypi_pre_release_downgrade_exits_3() {
 }
 
 #[test]
+fn fail_on_version_downgrade_ranks_a_composer_patch_above_its_release() {
+    for (old, new, code) in [
+        ("composer-patch-old.json", "composer-patch-new.json", 0),
+        ("composer-patch-new.json", "composer-patch-old.json", 3),
+    ] {
+        let out = sbom_diff()
+            .arg(fixture(old))
+            .arg(fixture(new))
+            .arg("--fail-on")
+            .arg("version-downgrade")
+            .output()
+            .unwrap();
+
+        assert_eq!(out.status.code(), Some(code), "{old} -> {new}");
+    }
+}
+
+#[test]
 fn fail_on_version_downgrade_upgrade_exits_0() {
     // golden fixtures only have upgrades (1.0.0 -> 1.1.0)
     let out = sbom_diff()

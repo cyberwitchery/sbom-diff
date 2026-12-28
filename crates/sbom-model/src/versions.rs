@@ -3,7 +3,8 @@
 //! provides lenient version parsing for SBOM component versions, supporting
 //! semver, dot-separated numeric strings, PEP 440 (Python) versions,
 //! Debian and RPM epoch/revision versions, Maven (Java) versions, NuGet
-//! (.NET) versions, Alpine `apk` versions, and opaque version strings.
+//! (.NET) versions, Alpine `apk` versions, Composer (PHP) versions, and opaque
+//! version strings.
 //!
 //! two entry points parse a version string: [`Version::parse_lenient`] infers
 //! the format from the string alone, and [`Version::parse_for_ecosystem`]
@@ -32,6 +33,7 @@ use std::cmp::Ordering;
 ///   release labels case-insensitively
 /// - Alpine `apk` versions, whose `-rN` package revision looks like a semver
 ///   pre-release but ranks above the bare version
+/// - Composer (PHP) versions, whose `-pN` patch release does the same
 /// - opaque strings that cannot be compared
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Version {
@@ -97,6 +99,15 @@ pub enum Version {
     /// variant — the shape alone does not distinguish `1.2.3-r4` from a semver
     /// pre-release.
     Apk(String),
+    /// Composer (PHP) version, in the form Composer normalizes it to
+    /// (`1.2.0.0-RC1` for `v1.2-rc.1`) and compared with PHP's
+    /// `version_compare`: `dev`, `alpha`, `beta` and `RC` rank below the bare
+    /// version and `patch` above it. a numeric branch such as `1.x-dev` is the
+    /// highest version of its line; a named one such as `dev-main` has no order.
+    /// only [`parse_for_ecosystem`](Version::parse_for_ecosystem) produces this
+    /// variant — the shape alone does not distinguish `1.2.3-p1` from a semver
+    /// pre-release.
+    Composer(String),
     /// non-parseable version string where ordering cannot be determined.
     Opaque(String),
 }
@@ -206,10 +217,12 @@ impl Version {
     /// ordered by Maven's version-order algorithm, `nuget` versions as
     /// [`Nuget`](Version::Nuget) and ordered by NuGet.Versioning's rules,
     /// `pypi` versions as [`Pep440`](Version::Pep440) and ordered by PEP 440,
-    /// and `apk` versions as [`Apk`](Version::Apk) and ordered by apk-tools'
-    /// own algorithm. a leading `v`/`V` is stripped, as [`parse_lenient`](Self::parse_lenient)
+    /// `apk` versions as [`Apk`](Version::Apk) and ordered by apk-tools' own
+    /// algorithm, and `composer` versions as [`Composer`](Version::Composer) and
+    /// ordered by Composer's rules. a leading `v`/`V` is stripped, as [`parse_lenient`](Self::parse_lenient)
     /// does; a string that is still not a valid version for that ecosystem is
-    /// [`Opaque`](Version::Opaque) rather than being retried as semver.
+    /// [`Opaque`](Version::Opaque) rather than being retried as semver, except
+    /// for `composer`, where [`parse_lenient`](Self::parse_lenient) reads it.
     ///
     /// # Examples
     ///
@@ -252,6 +265,11 @@ impl Version {
     /// let base = Version::parse_for_ecosystem(Some("apk"), "1.2.3");
     /// assert_eq!(rebuild.partial_cmp_lenient(&base), Some(Ordering::Greater));
     ///
+    /// // `-p3` is a Composer patch release, above the version it patches
+    /// let patch = Version::parse_for_ecosystem(Some("composer"), "103.0.6-p3");
+    /// let base = Version::parse_for_ecosystem(Some("composer"), "103.0.6");
+    /// assert_eq!(patch.partial_cmp_lenient(&base), Some(Ordering::Greater));
+    ///
     /// let guessed = Version::parse_for_ecosystem(None, "1.2.3-1ubuntu2");
     /// assert_eq!(guessed, Version::parse_lenient("1.2.3-1ubuntu2"));
     /// ```
@@ -277,6 +295,7 @@ impl Version {
             Scheme::Apk => parse_apk(s)
                 .or_else(|| parse_apk(strip_v_prefix(s)))
                 .unwrap_or_else(|| Version::Opaque(s.to_string())),
+            Scheme::Composer => parse_composer(s).unwrap_or_else(|| Version::parse_lenient(s)),
         }
     }
 
@@ -299,13 +318,14 @@ impl Version {
     ///   release labels below one that carries none, then the labels
     /// - **Apk vs Apk**: token by token, via apk-tools' own algorithm. a
     ///   version apk's tokenizer rejects is declined
+    /// - **Composer vs Composer**: part by part, via PHP's `version_compare`
     /// - **Pep440 against Pep440, Semver or Numeric** (either direction): the
     ///   other side is read as a PEP 440 version and both are ordered per PEP
     ///   440. a semver pre-release that isn't a PEP 440 suffix (say
     ///   `1.0.0-foo.bar`) has no PEP 440 reading, so that pair stays `None`
     /// - **Any other pair** (including any Opaque, any two of Deb, Rpm, Maven,
-    ///   Nuget and Apk, or any of them against a semver/numeric/PEP 440
-    ///   version): `None`
+    ///   Nuget, Apk and Composer, or any of them against a semver/numeric/PEP
+    ///   440 version): `None`
     ///
     /// deliberately weaker than [`PartialOrd`]: even two identical
     /// [`Opaque`](Version::Opaque) versions compare `None`.
@@ -370,6 +390,9 @@ impl Version {
                 },
             ) => Some(nuget_cmp((av, arel), (bv, brel))),
             (Version::Apk(a), Version::Apk(b)) => apk_cmp(a, b),
+            (Version::Composer(a), Version::Composer(b)) => {
+                Some(composer_parts(a).cmp(&composer_parts(b)))
+            }
             (Version::Pep440(_), _) | (_, Version::Pep440(_)) => {
                 Some(pep440_cmp(&as_pep440(self)?, &as_pep440(other)?))
             }
@@ -411,6 +434,7 @@ enum Scheme {
     Nuget,
     Pypi,
     Apk,
+    Composer,
 }
 
 impl Scheme {
@@ -422,6 +446,7 @@ impl Scheme {
             Some(e) if e.eq_ignore_ascii_case("nuget") => Scheme::Nuget,
             Some(e) if e.eq_ignore_ascii_case("pypi") => Scheme::Pypi,
             Some(e) if e.eq_ignore_ascii_case("apk") => Scheme::Apk,
+            Some(e) if e.eq_ignore_ascii_case("composer") => Scheme::Composer,
             _ => Scheme::Infer,
         }
     }
@@ -633,6 +658,7 @@ fn as_pep440(v: &Version) -> Option<Pep440> {
         | Version::Maven(_)
         | Version::Nuget { .. }
         | Version::Apk(_)
+        | Version::Composer(_)
         | Version::Opaque(_) => None,
     }
 }
@@ -1548,6 +1574,133 @@ fn apk_tail_cmp(a: Option<&ApkPart>, b: Option<&ApkPart>) -> Ordering {
 
     let token = |p: Option<&ApkPart>| p.map_or(ApkToken::End, ApkPart::token);
     token(b).cmp(&token(a))
+}
+
+/// normalizes a Composer version the way Composer's `VersionParser` does,
+/// declining what that refuses, and named branches, which have no order.
+fn parse_composer(s: &str) -> Option<Version> {
+    let s = strip_v_prefix(s);
+    let is_build = |s: &str| !s.is_empty() && !s.contains(|c: char| c.is_ascii_whitespace());
+    let s = match s.split_once('+') {
+        Some((version, build)) if is_build(build) => version,
+        _ => s,
+    };
+    composer_release(s)
+        .or_else(|| composer_branch(s))
+        .map(Version::Composer)
+}
+
+/// one to four numbers and a stability.
+fn composer_release(s: &str) -> Option<String> {
+    let digits = |s: &str| s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (major, mut rest) = s.split_at(digits(s));
+    if major.is_empty() {
+        return None;
+    }
+
+    let mut version = major.to_string();
+    for _ in 0..3 {
+        match rest.strip_prefix('.').map(|s| s.split_at(digits(s))) {
+            Some((number, tail)) if !number.is_empty() => {
+                version = version + "." + number;
+                rest = tail;
+            }
+            _ => version += ".0",
+        }
+    }
+    Some(version + &composer_stability(rest)?)
+}
+
+/// a numeric branch such as `1.x-dev`, whose open parts become `9999999`.
+fn composer_branch(s: &str) -> Option<String> {
+    let mut parts = strip_composer_dev(s)?.split('.');
+    let mut version = Vec::new();
+    for i in 0..4 {
+        version.push(match parts.next() {
+            None | Some("x" | "X" | "*") if i > 0 => "9999999",
+            Some(number) if is_digits(number) => number,
+            _ => return None,
+        });
+    }
+    parts.next().is_none().then(|| version.join(".") + "-dev")
+}
+
+/// the normalized form of what follows the numbers of a version: `-beta2` for
+/// `.b.2`, empty for `-stable`.
+fn composer_stability(s: &str) -> Option<String> {
+    let (s, dev) = strip_composer_dev(s).map_or((s, ""), |s| (s, "-dev"));
+    let s = s.strip_prefix(['.', '_', '-']).unwrap_or(s);
+    if s.is_empty() {
+        return Some(dev.to_string());
+    }
+
+    let (word, number) = s.split_at(
+        s.find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(s.len()),
+    );
+    let digits = number.strip_prefix(['.', '-']).unwrap_or(number);
+    if !number.is_empty() && !digits.split(['.', '-']).all(is_digits) {
+        return None;
+    }
+    let name = match word.to_ascii_lowercase().as_str() {
+        // Composer keeps any other case as a word of its own
+        "stable" if word == "stable" => return Some(String::new()),
+        "stable" => "stable",
+        "alpha" | "a" => "alpha",
+        "beta" | "b" => "beta",
+        "rc" => "RC",
+        "patch" | "pl" | "p" => "patch",
+        _ => return None,
+    };
+    Some(format!("-{name}{digits}{dev}"))
+}
+
+/// what precedes a closing `dev` and its optional separator.
+fn strip_composer_dev(s: &str) -> Option<&str> {
+    let (rest, dev) = s.split_at_checked(s.len().checked_sub(3)?)?;
+    dev.eq_ignore_ascii_case("dev")
+        .then(|| rest.strip_suffix(['.', '-']).unwrap_or(rest))
+}
+
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// one part of a normalized Composer version, in the order `version_compare`
+/// gives them. a number is its length and its digits, without leading zeros.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ComposerPart<'a> {
+    Unknown,
+    Dev,
+    Alpha,
+    Beta,
+    Rc,
+    End,
+    Number(usize, &'a str),
+    Patch,
+}
+
+/// splits a normalized Composer version into its parts, closed by an `End`.
+fn composer_parts(s: &str) -> Vec<ComposerPart<'_>> {
+    let mut parts = Vec::new();
+    for part in s.split(['.', '-']) {
+        let digits = part.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        match &part[..part.len() - digits.len()] {
+            "" => {}
+            "dev" => parts.push(ComposerPart::Dev),
+            "alpha" => parts.push(ComposerPart::Alpha),
+            "beta" => parts.push(ComposerPart::Beta),
+            "RC" => parts.push(ComposerPart::Rc),
+            "patch" => parts.push(ComposerPart::Patch),
+            _ => parts.push(ComposerPart::Unknown),
+        }
+        if !digits.is_empty() {
+            let digits = digits.trim_start_matches('0');
+            parts.push(ComposerPart::Number(digits.len(), digits));
+        }
+    }
+    parts.push(ComposerPart::End);
+    parts
 }
 
 /// convenience function: returns `true` if `new_ver` is a downgrade from
@@ -2580,6 +2733,7 @@ mod tests {
             ("NuGet", "nuget", "1.0.0-rc"),
             ("PyPI", "pypi", "1.0.2a"),
             ("APK", "apk", "1.0-r1"),
+            ("Composer", "composer", "1.0.0-p1"),
         ] {
             assert_eq!(
                 Version::parse_for_ecosystem(Some(upper), s),
@@ -2992,6 +3146,9 @@ mod tests {
             "1.0_alpha1",
             "1.0~abcdef",
             "1.2.3a-r1",
+            // composer
+            "103.0.6-p3",
+            "1.x-dev",
             // maven
             "1.0-SNAPSHOT",
             "2.0.0.Final",
@@ -3004,6 +3161,7 @@ mod tests {
                     Version::Rpm { .. }
                         | Version::Nuget { .. }
                         | Version::Apk(_)
+                        | Version::Composer(_)
                         | Version::Maven(_)
                 ),
                 "{s}"
@@ -4093,6 +4251,81 @@ mod tests {
             }
         }
     }
+
+    /// every row as Composer's `VersionParser` and PHP's `version_compare` answer.
+    #[test]
+    fn composer_orders_versions_as_composer_does() {
+        use Ordering::{Equal, Greater, Less};
+
+        for (a, b, expected) in [
+            ("103.0.6", "103.0.6-p3", Less),
+            ("103.0.6-p9", "103.0.6-p10", Less),
+            ("103.0.6-p3", "103.0.7", Less),
+            // the stabilities, lowest first
+            ("1.0.0-STABLE", "1.0.0-dev", Less),
+            ("1.0.0-dev", "1.0.0-alpha1", Less),
+            ("1.0.0-alpha10", "1.0.0-beta9", Less),
+            ("1.0.0-beta9", "1.0.0-beta10", Less),
+            ("1.0.0-beta10", "1.0.0-RC1", Less),
+            ("1.0.0-RC1-dev", "1.0.0-RC1", Less),
+            ("1.0.0-RC2", "1.0.0", Less),
+            // an absent number is below 0
+            ("1.0.0-p", "1.0.0-patch0", Less),
+            ("1.0.0-beta.2", "1.0.0-beta.2.1", Less),
+            // spellings of one version
+            ("1", "1.0.0.0", Equal),
+            ("1.0.", "1.00", Equal),
+            ("v1.2.3+20240115", "1.2.3", Equal),
+            ("1.0.0-stable2-dev", "1.0.0", Equal),
+            ("1.0.0a", "1.0.0-Alpha", Equal),
+            ("1.0.0_b2", "1.0.0-beta.2", Equal),
+            ("1.0.0-RC1", "1.0.0-rc.1", Equal),
+            ("1.0.0-pl1.2", "1.0.0-patch-1-2", Equal),
+            ("1.0.0--dev", "1.0.0betaDEV", Less),
+            // numeric branches
+            ("1.99.0", "1.x-dev", Less),
+            ("1.0.x-dev", "1.X.*.dev", Less),
+            ("1.x-dev", "2.0.0-alpha1", Less),
+            ("9999999-dev", "1.x-dev", Greater),
+            // dates and numbers past u64
+            ("2024.01.15", "2024.02.01", Less),
+            ("1.0.0", "20240115", Less),
+            ("1.18446744073709551616", "1.18446744073709551617", Less),
+            ("1.99999999999999999999", "1.0100000000000000000000", Less),
+        ] {
+            let order = |a, b| compare_versions_for_ecosystem(Some("composer"), a, b);
+            assert_eq!(order(a, b), Some(expected), "{a} vs {b}");
+            assert_eq!(order(b, a), Some(expected.reverse()), "{b} vs {a}");
+        }
+    }
+
+    /// what Composer refuses, its named branches, and dates with hyphens.
+    #[test]
+    fn composer_leaves_other_versions_as_the_string_only_path_reads_them() {
+        for s in [
+            "",
+            "dev-main",
+            "dev-main as 1.0.x-dev",
+            "x-dev",
+            "1.x",
+            "1.0.0-1",
+            "1.0.0-foo",
+            "1.0.0-beta.",
+            "1.0.0-beta2..1",
+            "1.0.0-beta_dev",
+            "1.0.0+",
+            "1.0.0+a b",
+            "1.0.0.0.0",
+            "1.0.0.0.0-dev",
+            "2024-01-15",
+        ] {
+            let version = Version::parse_for_ecosystem(Some("composer"), s);
+            assert_eq!(version, Version::parse_lenient(s), "{s}");
+            let release = Version::parse_for_ecosystem(Some("composer"), "1.0.0");
+            assert_eq!(version.partial_cmp_lenient(&release), None, "{s}");
+        }
+    }
+
     #[test]
     fn distinct_variants_stay_uncomparable_outside_semver_numeric_pep440() {
         let samples = [
@@ -4103,6 +4336,8 @@ mod tests {
             Version::parse_for_ecosystem(Some("nuget"), "1.2.3-1"),
             Version::parse_for_ecosystem(Some("nuget"), "1.2.3"),
             Version::parse_for_ecosystem(Some("apk"), "1.2.3-r1"),
+            Version::parse_for_ecosystem(Some("composer"), "1.2.3-p1"),
+            Version::parse_for_ecosystem(Some("composer"), "1.2.3"),
             Version::parse_for_ecosystem(Some("pypi"), "1.2.3"),
             Version::parse_lenient("1.2.3"),
             Version::parse_lenient("2024.01.15"),
@@ -4118,7 +4353,7 @@ mod tests {
                 distinct.push(*k);
             }
         }
-        assert_eq!(distinct.len(), 9, "{samples:?}");
+        assert_eq!(distinct.len(), 10, "{samples:?}");
         // only semver, numeric and pep440 order against each other
         let inferred = |v: &Version| {
             matches!(

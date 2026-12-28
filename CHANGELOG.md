@@ -9,6 +9,7 @@
 - a CycloneDX 1.7 `versionRange` is not compared, and a warning says so
 - fix an SPDX expression in a CycloneDX `license.name`, where syft puts it when the package has another license as well, reading as one unknown license: `--deny-license GPL-2.0-only` and `--fail-on copyleft-added` passed on `GPL-2.0-only AND BSD-3-Clause`, and `--allow-license MIT` failed on `MIT OR GPL-3.0-only`
 - fix a license written another way counting as a license change, in the report and under `--fail-on license-changed`: `GPL-3.0` to `GPL-3.0-only`, `GPL-2.0+` to `GPL-2.0-or-later`, or a `license.name` of `mit` to `MIT`
+- fix composer versions being ordered as semver, where a `-p3` or `-RC1` is plain text: `--fail-on version-downgrade` failed on Magento's security patch `103.0.6` to `103.0.6-p3` and on `1.0.0-beta9` to `1.0.0-beta10`, and passed on `103.0.6-p3` back to `103.0.6`. they are now ordered as composer orders them. `sbom-model` adds `Version::Composer`
 - fix a valid CycloneDX 1.3 or 1.4 XML document printing a warning that it failed to parse as a later version
 - fix a CycloneDX 1.5 JSON document with an `evidence.callstack` that has no `frames` failing to load
 - removed from `sbom-model-cyclonedx`: `Error::XmlRewrite`
