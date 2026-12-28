@@ -405,7 +405,14 @@ struct PurlKey {
 impl PurlKey {
     fn new(component: &Component) -> Option<Self> {
         let purl = component.parsed_purl()?;
-        let qualifier = |key| purl.qualifiers().get(key).map(|value| value.to_string());
+        let qualifier = |key: &str| {
+            let value = purl.qualifiers().get(key)?.to_string();
+            // a package built for every platform may be any of its variants, and conda's
+            // `type` is the format of the file.
+            let any = matches!(key, "arch" | "subdir")
+                && matches!(value.as_str(), "all" | "any" | "noarch");
+            (!any && (key != "type" || purl.ty() != "conda")).then_some(value)
+        };
         let mut subpath = purl.subpath().map(str::to_string);
         let (mut go_module, mut go_major) = (None, None);
         if purl.ty() == "golang" {
@@ -3726,6 +3733,15 @@ mod tests {
                     ("", "v0.9.0#sdk/armresourcegraph"),
                 ],
             ),
+            // a subpath outside go is a variant
+            (
+                "pkg:cocoapods/GoogleUtilities",
+                &[
+                    ("7.5.2#Logger", "7.6.0#Logger"),
+                    ("7.5.3#Network", ""),
+                    ("", "7.5.1#Reachability"),
+                ],
+            ),
             // versions without an order
             (
                 "pkg:oci/app",
@@ -3828,6 +3844,40 @@ mod tests {
                     ("", "2.0"),
                 ],
             ),
+            // one for every platform names no variant either
+            (
+                "pkg:conda/chardet",
+                &[
+                    ("7.7.0?subdir=linux-64", "7.6.0?subdir=noarch"),
+                    ("7.7.0?subdir=win-64", ""),
+                ],
+            ),
+            (
+                "pkg:deb/debian/y",
+                &[("2.0?arch=all", "2.5?arch=amd64"), ("", "2.5?arch=i386")],
+            ),
+            (
+                "pkg:maven/org.example/y",
+                &[
+                    ("2.0?classifier=all", ""),
+                    ("", "2.5?classifier=linux"),
+                    ("", "2.5?classifier=osx"),
+                ],
+            ),
+            // the type of a conda package is the format of its file
+            (
+                "pkg:conda/lame",
+                &[
+                    (
+                        "4.0?subdir=linux-64&type=conda",
+                        "3.100?subdir=linux-64&type=tar.bz2",
+                    ),
+                    (
+                        "4.0?subdir=osx-64&type=conda",
+                        "3.100?subdir=osx-64&type=tar.bz2",
+                    ),
+                ],
+            ),
             // a named variant beside it stays apart
             (
                 "pkg:rpm/redhat/y",
@@ -3835,6 +3885,14 @@ mod tests {
                     ("2.0", "2.5?arch=i686"),
                     ("2.4?arch=x86_64", ""),
                     ("", "2.6?arch=aarch64"),
+                ],
+            ),
+            (
+                "pkg:rpm/redhat/y",
+                &[
+                    ("2.5?arch=i686", ""),
+                    ("2.6?arch=aarch64", "2.7"),
+                    ("", "2.4?arch=x86_64"),
                 ],
             ),
             // the main artifact on both sides pairs with itself
