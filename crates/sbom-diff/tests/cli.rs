@@ -1081,6 +1081,19 @@ fn fail_on_version_downgrade_ranks_a_composer_patch_above_its_release() {
 }
 
 #[test]
+fn fail_on_version_downgrade_go_stdlib_downgrade_exits_3() {
+    let out = sbom_diff()
+        .arg(fixture("go-stdlib-new.json"))
+        .arg(fixture("go-stdlib-old.json"))
+        .arg("--fail-on")
+        .arg("version-downgrade")
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(3));
+}
+
+#[test]
 fn fail_on_version_downgrade_upgrade_exits_0() {
     // golden fixtures only have upgrades (1.0.0 -> 1.1.0)
     let out = sbom_diff()
