@@ -140,8 +140,8 @@ fn render(diff: &Diff) -> Result<(), Error> {
 components are matched in three passes:
 
 1. **by id**: components with the same `ComponentId` (usually purl) are paired
-2. **by purl**: unmatched components whose purls parse are paired on the purl's type, namespace and name, in canonical form, so a version bump pairs whatever the `name` field says
-3. **by identity**: what is left is reconciled by name, ecosystem and purl namespace; a component without a purl matches on name alone
+2. **by purl**: unmatched components whose purls parse are paired on the purl's type, namespace and name, in canonical form, so a version bump pairs whatever the `name` field says; a package listed in several variants (architectures, classifiers, platforms) pairs each with itself only, or with one that names no variant when the other side has none without one, while a go module of a repository only ever pairs with itself
+3. **by identity**: what is left, other than the variants kept apart in pass 2, is reconciled by name, ecosystem and purl namespace; a component without a purl matches on name alone
 
 this allows detecting version bumps even when the purl changes (e.g., `pkg:npm/foo@1.0` vs `pkg:npm/foo@2.0`).
 
